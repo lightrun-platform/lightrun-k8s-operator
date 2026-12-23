@@ -1,4 +1,4 @@
-ARG base_image_tag=alpine-3.25.1-r6
+ARG base_image_tag=alpine-3.25.1-r7
 
 FROM lightruncom/prod-base:${base_image_tag}
 ARG FILE
