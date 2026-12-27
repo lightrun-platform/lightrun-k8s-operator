@@ -487,6 +487,9 @@ var _ = Describe("Application container image ownership", func() {
 	DescribeTable("does not change the workload when it is already patched",
 		func(name string, wt agentsv1beta.WorkloadType) {
 			workload := imgWorkload(name, wt)
+			spec := imgPodSpec(workload)
+			emptyEnv := []corev1.EnvVar{{Name: "JAVA_TOOL_OPTIONS"}}
+			spec.Containers = append(spec.Containers, corev1.Container{Name: "unselected", Image: imgAppImage, Env: emptyEnv})
 			imgCreate(ctx, workload)
 			agent := imgStartAgent(ctx, name, wt, "app")
 			imgRefresh(ctx, workload)
@@ -496,6 +499,7 @@ var _ = Describe("Application container image ownership", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result.Requeue).To(BeFalse())
 			imgRefresh(ctx, workload)
+			Expect(imgPodSpec(workload).Containers[1].Env).To(Equal(emptyEnv))
 			Expect(workload.GetResourceVersion()).To(Equal(version))
 		},
 		imgBothWorkloads("noop"),
