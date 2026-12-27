@@ -121,6 +121,7 @@ func (r *LightrunJavaAgentReconciler) reconcileDeployment(ctx context.Context, l
 	}
 
 	if oldLrjaName, ok := originalDeployment.Annotations[annotationAgentName]; ok && oldLrjaName != lightrunJavaAgent.Name {
+		// The agent in this workload belongs to another CR, so there is nothing of ours to clean up.
 		if !lightrunJavaAgent.ObjectMeta.DeletionTimestamp.IsZero() {
 			return ctrl.Result{}, r.removeFinalizer(ctx, lightrunJavaAgent, finalizerName)
 		}
@@ -246,6 +247,7 @@ func (r *LightrunJavaAgentReconciler) reconcileDeployment(ctx context.Context, l
 		return r.workloadPatchError(ctx, lightrunJavaAgent, err)
 	}
 
+	// Fail with a conflict if the cached object is outdated, so we do not re-add a container that was just renamed.
 	deploymentApplyConfig.WithResourceVersion(originalDeployment.ResourceVersion)
 	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(deploymentApplyConfig)
 	if err != nil {
@@ -268,6 +270,7 @@ func (r *LightrunJavaAgentReconciler) reconcileDeployment(ctx context.Context, l
 	// Client side patch (we can't rollback JAVA_TOOL_OPTIONS env with server side apply)
 	log.V(2).Info("Patching Java Env", "Deployment", deploymentName, "LightunrJavaAgent", lightrunJavaAgent.Name)
 	originalDeployment = &appsv1.Deployment{}
+	// Use the apply response, because the cache may not have our change yet.
 	if err = runtime.DefaultUnstructuredConverter.FromUnstructured(patch.Object, originalDeployment); err != nil {
 		return r.errorStatus(ctx, lightrunJavaAgent, err)
 	}
@@ -327,6 +330,7 @@ func (r *LightrunJavaAgentReconciler) reconcileStatefulSet(ctx context.Context, 
 
 	// Check if already patched by another LightrunJavaAgent
 	if oldLrjaName, ok := originalStatefulSet.Annotations[annotationAgentName]; ok && oldLrjaName != lightrunJavaAgent.Name {
+		// The agent in this workload belongs to another CR, so there is nothing of ours to clean up.
 		if !lightrunJavaAgent.ObjectMeta.DeletionTimestamp.IsZero() {
 			return ctrl.Result{}, r.removeFinalizer(ctx, lightrunJavaAgent, finalizerName)
 		}
@@ -437,6 +441,7 @@ func (r *LightrunJavaAgentReconciler) reconcileStatefulSet(ctx context.Context, 
 		return r.workloadPatchError(ctx, lightrunJavaAgent, err)
 	}
 
+	// Fail with a conflict if the cached object is outdated, so we do not re-add a container that was just renamed.
 	statefulSetApplyConfig.WithResourceVersion(originalStatefulSet.ResourceVersion)
 	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(statefulSetApplyConfig)
 	if err != nil {
@@ -457,6 +462,7 @@ func (r *LightrunJavaAgentReconciler) reconcileStatefulSet(ctx context.Context, 
 	// Client side patch (we can't rollback JAVA_TOOL_OPTIONS env with server side apply)
 	log.V(2).Info("Patching Java Env", "StatefulSet", lightrunJavaAgent.Spec.WorkloadName, "LightunrJavaAgent", lightrunJavaAgent.Name)
 	originalStatefulSet = &appsv1.StatefulSet{}
+	// Use the apply response, because the cache may not have our change yet.
 	if err = runtime.DefaultUnstructuredConverter.FromUnstructured(patch.Object, originalStatefulSet); err != nil {
 		return r.errorStatus(ctx, lightrunJavaAgent, err)
 	}
