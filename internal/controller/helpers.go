@@ -111,7 +111,8 @@ func (r *LightrunJavaAgentReconciler) releaseContainerImages(ctx context.Context
 }
 
 func optimisticMergeFrom(obj client.Object) client.Patch {
-	return client.MergeFromWithOptions(obj.DeepCopyObject().(client.Object), client.MergeFromWithOptimisticLock{})
+	// A JSON merge patch replaces the whole containers list and drops fields this client version does not know.
+	return client.StrategicMergeFrom(obj.DeepCopyObject().(client.Object), client.MergeFromWithOptimisticLock{})
 }
 
 func appliedContainers(entry *metav1.ManagedFieldsEntry, fieldManager string) (map[string]interface{}, map[string]interface{}, error) {

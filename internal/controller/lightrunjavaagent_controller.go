@@ -121,6 +121,9 @@ func (r *LightrunJavaAgentReconciler) reconcileDeployment(ctx context.Context, l
 	}
 
 	if oldLrjaName, ok := originalDeployment.Annotations[annotationAgentName]; ok && oldLrjaName != lightrunJavaAgent.Name {
+		if !lightrunJavaAgent.ObjectMeta.DeletionTimestamp.IsZero() {
+			return ctrl.Result{}, r.removeFinalizer(ctx, lightrunJavaAgent, finalizerName)
+		}
 		log.Error(err, "Deployment already patched by LightrunJavaAgent", "Existing LightrunJavaAgent", oldLrjaName)
 		return r.errorStatus(ctx, lightrunJavaAgent, errors.New("deployment already patched: "+deploymentName))
 	}
@@ -322,6 +325,15 @@ func (r *LightrunJavaAgentReconciler) reconcileStatefulSet(ctx context.Context, 
 		}
 	}
 
+	// Check if already patched by another LightrunJavaAgent
+	if oldLrjaName, ok := originalStatefulSet.Annotations[annotationAgentName]; ok && oldLrjaName != lightrunJavaAgent.Name {
+		if !lightrunJavaAgent.ObjectMeta.DeletionTimestamp.IsZero() {
+			return ctrl.Result{}, r.removeFinalizer(ctx, lightrunJavaAgent, finalizerName)
+		}
+		log.Error(err, "StatefulSet already patched by LightrunJavaAgent", "Existing LightrunJavaAgent", oldLrjaName)
+		return r.errorStatus(ctx, lightrunJavaAgent, errors.New("statefulset :"+statefulSetName+" already patched"))
+	}
+
 	if err = r.releaseContainerImages(ctx, originalStatefulSet, fieldManager); err != nil {
 		return r.workloadPatchError(ctx, lightrunJavaAgent, err)
 	}
@@ -352,12 +364,6 @@ func (r *LightrunJavaAgentReconciler) reconcileStatefulSet(ctx context.Context, 
 		}
 		// Nothing to do here
 		return r.successStatus(ctx, lightrunJavaAgent, reconcileTypeProgressing)
-	}
-
-	// Check if already patched by another LightrunJavaAgent
-	if oldLrjaName, ok := originalStatefulSet.Annotations[annotationAgentName]; ok && oldLrjaName != lightrunJavaAgent.Name {
-		log.Error(err, "StatefulSet already patched by LightrunJavaAgent", "Existing LightrunJavaAgent", oldLrjaName)
-		return r.errorStatus(ctx, lightrunJavaAgent, errors.New("statefulset :"+statefulSetName+" already patched"))
 	}
 
 	// Add finalizer if not already present

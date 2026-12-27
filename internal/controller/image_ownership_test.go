@@ -684,4 +684,50 @@ var _ = Describe("Application container image ownership", func() {
 		Entry("Deployment", "img-race-depl", agentsv1beta.WorkloadTypeDeployment),
 		Entry("StatefulSet", "img-race-sts", agentsv1beta.WorkloadTypeStatefulSet),
 	)
+
+	DescribeTable("leaves the workload alone when the deleted agent no longer owns it",
+		func(name string, wt agentsv1beta.WorkloadType) {
+			workload := imgWorkload(wt, name)
+			imgCreate(ctx, workload)
+			first := imgStartAgent(ctx, name, wt, "app")
+			imgSelect(ctx, first, "missing")
+			_, err := imgReconcile(ctx, k8sClient, first)
+			Expect(err).To(MatchError(errNoMatchingContainer))
+
+			second := imgAgent(name+"-second", name, wt)
+			second.Namespace = metav1.NamespaceDefault
+			Expect(k8sClient.Create(ctx, second)).To(Succeed())
+			DeferCleanup(func(ctx context.Context) {
+				Expect(k8sClient.Delete(ctx, second)).To(Succeed())
+				imgFinishDeletion(ctx, second)
+			})
+			_, err = imgReconcile(ctx, k8sClient, second)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(workload), workload)).To(Succeed())
+			Expect(workload.GetAnnotations()).To(HaveKeyWithValue(annotationAgentName, second.Name))
+			version := workload.GetResourceVersion()
+
+			Expect(k8sClient.Delete(ctx, first)).To(Succeed())
+			_, err = imgReconcile(ctx, k8sClient, first)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(first), first))).To(BeTrue())
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(workload), workload)).To(Succeed())
+			Expect(workload.GetResourceVersion()).To(Equal(version))
+		},
+		Entry("Deployment", "img-owner-depl", agentsv1beta.WorkloadTypeDeployment),
+		Entry("StatefulSet", "img-owner-sts", agentsv1beta.WorkloadTypeStatefulSet),
+	)
+
+	It("sends only the changed container fields in a workload patch", func() {
+		deployment := imgDeployment("img-patch-body", metav1.NamespaceDefault)
+		deployment.ResourceVersion = "1"
+		patch := optimisticMergeFrom(deployment)
+		container := &deployment.Spec.Template.Spec.Containers[0]
+		container.Env = append(container.Env, corev1.EnvVar{Name: "JAVA_TOOL_OPTIONS", Value: "-agentpath:test"})
+
+		body, err := patch.Data(deployment)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(body)).To(ContainSubstring("-agentpath:test"))
+		Expect(string(body)).NotTo(ContainSubstring(imgAppImage))
+	})
 })
