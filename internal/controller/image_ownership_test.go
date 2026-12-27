@@ -126,6 +126,120 @@ func imgWorkloadImage(workload client.Object) string {
 	return ""
 }
 
+type imgStaleReadClient struct {
+	client.Client
+	stale client.Object
+}
+
+func (c *imgStaleReadClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	switch target := obj.(type) {
+	case *appsv1.Deployment:
+		if stale, ok := c.stale.(*appsv1.Deployment); ok {
+			stale.DeepCopyInto(target)
+			return nil
+		}
+	case *appsv1.StatefulSet:
+		if stale, ok := c.stale.(*appsv1.StatefulSet); ok {
+			stale.DeepCopyInto(target)
+			return nil
+		}
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func imgWorkload(wt agentsv1beta.WorkloadType, name string) client.Object {
+	if wt == agentsv1beta.WorkloadTypeStatefulSet {
+		return imgStatefulSet(name, metav1.NamespaceDefault)
+	}
+	return imgDeployment(name, metav1.NamespaceDefault)
+}
+
+func imgPodSpec(workload client.Object) *corev1.PodSpec {
+	GinkgoHelper()
+	switch w := workload.(type) {
+	case *appsv1.Deployment:
+		return &w.Spec.Template.Spec
+	case *appsv1.StatefulSet:
+		return &w.Spec.Template.Spec
+	}
+	Fail("unsupported workload type")
+	return nil
+}
+
+func imgUserApply(ctx context.Context, workload client.Object, containerName string) error {
+	obj := workload.DeepCopyObject().(client.Object)
+	kind := "Deployment"
+	if _, ok := obj.(*appsv1.StatefulSet); ok {
+		kind = "StatefulSet"
+	}
+	imgPodSpec(obj).Containers[0].Name = containerName
+	fields, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
+	if err != nil {
+		return err
+	}
+	u := &unstructured.Unstructured{Object: fields}
+	u.SetGroupVersionKind(appsv1.SchemeGroupVersion.WithKind(kind))
+	unstructured.RemoveNestedField(u.Object, "status")
+	unstructured.RemoveNestedField(u.Object, "metadata", "creationTimestamp")
+	unstructured.RemoveNestedField(u.Object, "spec", "template", "metadata", "creationTimestamp")
+	return k8sClient.Patch(ctx, u, client.Apply, client.FieldOwner("gitops"), client.ForceOwnership)
+}
+
+func imgContainers(ctx context.Context, workload client.Object) map[string]string {
+	GinkgoHelper()
+	Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(workload), workload)).To(Succeed())
+	images := map[string]string{}
+	for _, c := range imgPodSpec(workload).Containers {
+		images[c.Name] = c.Image
+	}
+	return images
+}
+
+func imgReconcile(ctx context.Context, c client.Client, agent client.Object) (ctrl.Result, error) {
+	reconciler := &LightrunJavaAgentReconciler{Client: c, Scheme: k8sClient.Scheme(), Log: logger}
+	return reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(agent)})
+}
+
+func imgFinishDeletion(ctx context.Context, agent client.Object) {
+	GinkgoHelper()
+	Eventually(func() error {
+		_, err := imgReconcile(ctx, k8sClient, agent)
+		return err
+	}, imgTimeout, imgInterval).Should(Succeed())
+	Expect(apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(agent), agent))).To(BeTrue())
+}
+
+func imgRenameStatefulSetContainer(ctx context.Context, workload, desired client.Object) {
+	GinkgoHelper()
+	err := imgUserApply(ctx, desired, "renamed")
+	if apierrors.IsInvalid(err) {
+		Expect(imgContainers(ctx, workload)).To(Equal(map[string]string{"app": imgAppImage}))
+		Skip("this Kubernetes version rejects StatefulSet containers without an image")
+	}
+	Expect(err).NotTo(HaveOccurred())
+	Expect(imgContainers(ctx, workload)).To(Equal(map[string]string{"app": "", "renamed": imgAppImage}))
+}
+
+func imgStartAgent(ctx context.Context, name string, wt agentsv1beta.WorkloadType, selector ...string) *agentsv1beta.LightrunJavaAgent {
+	GinkgoHelper()
+	s := corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: imgSecretName, Namespace: metav1.NamespaceDefault},
+		StringData: map[string]string{"lightrun_key": "k", "pinned_cert_hash": "h"},
+	}
+	Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, &s))).To(Succeed())
+	agent := imgAgent(name, name, wt)
+	agent.Namespace = metav1.NamespaceDefault
+	agent.Spec.ContainerSelector = selector
+	Expect(k8sClient.Create(ctx, agent)).To(Succeed())
+	DeferCleanup(func(ctx context.Context) {
+		Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, agent))).To(Succeed())
+		imgFinishDeletion(ctx, agent)
+	})
+	_, err := imgReconcile(ctx, k8sClient, agent)
+	Expect(err).NotTo(HaveOccurred())
+	return agent
+}
+
 func imgOwners(managedFields []metav1.ManagedFieldsEntry) []string {
 	owners := []string{}
 	for _, mf := range managedFields {
@@ -303,5 +417,121 @@ var _ = Describe("Application container image ownership", func() {
 			imgDeployment("img-del", metav1.NamespaceDefault), imgLegacyDeployment("img-del", metav1.NamespaceDefault, imgStaleImage), imgDeplOwner),
 		Entry("StatefulSet", "img-del-sts-agent", agentsv1beta.WorkloadTypeStatefulSet,
 			imgStatefulSet("img-del-sts", metav1.NamespaceDefault), imgLegacyStatefulSet("img-del-sts", metav1.NamespaceDefault, imgStaleImage), imgStsOwner),
+	)
+
+	It("removes the old container after a StatefulSet container is renamed with server-side apply", func() {
+		wt := agentsv1beta.WorkloadTypeStatefulSet
+		workload := imgWorkload(wt, "img-rename-sts")
+		desired := workload.DeepCopyObject().(client.Object)
+		Expect(imgUserApply(ctx, desired, "app")).To(Succeed())
+		DeferCleanup(func(ctx context.Context) { Expect(k8sClient.Delete(ctx, workload)).To(Succeed()) })
+		agent := imgStartAgent(ctx, workload.GetName(), wt, "app", "renamed")
+
+		imgRenameStatefulSetContainer(ctx, workload, desired)
+
+		_, err := imgReconcile(ctx, k8sClient, agent)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(imgContainers(ctx, workload)).To(Equal(map[string]string{"renamed": imgAppImage}))
+		renamed := imgPodSpec(workload).Containers[0]
+		Expect(renamed.VolumeMounts).To(HaveLen(1))
+		Expect(findEnvVarIndex("JAVA_TOOL_OPTIONS", renamed.Env)).NotTo(Equal(-1))
+	})
+
+	It("removes the old StatefulSet container when the selector does not match the new name", func() {
+		wt := agentsv1beta.WorkloadTypeStatefulSet
+		workload := imgWorkload(wt, "img-rename-miss")
+		desired := workload.DeepCopyObject().(client.Object)
+		Expect(imgUserApply(ctx, desired, "app")).To(Succeed())
+		DeferCleanup(func(ctx context.Context) { Expect(k8sClient.Delete(ctx, workload)).To(Succeed()) })
+		agent := imgStartAgent(ctx, workload.GetName(), wt, "app")
+
+		imgRenameStatefulSetContainer(ctx, workload, desired)
+		_, err := imgReconcile(ctx, k8sClient, agent)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(imgContainers(ctx, workload)).To(Equal(map[string]string{"renamed": imgAppImage}))
+		_, err = imgReconcile(ctx, k8sClient, agent)
+		Expect(err).To(MatchError(ContainSubstring("unable to find matching container")))
+	})
+
+	It("allows a Deployment container rename after the agent is deleted and recreated", func() {
+		wt := agentsv1beta.WorkloadTypeDeployment
+		workload := imgWorkload(wt, "img-rename-depl")
+		desired := workload.DeepCopyObject().(client.Object)
+		Expect(imgUserApply(ctx, desired, "app")).To(Succeed())
+		DeferCleanup(func(ctx context.Context) { Expect(k8sClient.Delete(ctx, workload)).To(Succeed()) })
+		agent := imgStartAgent(ctx, workload.GetName(), wt, "app")
+
+		Expect(apierrors.IsInvalid(imgUserApply(ctx, desired, "renamed"))).To(BeTrue())
+		Expect(imgContainers(ctx, workload)).To(Equal(map[string]string{"app": imgAppImage}))
+
+		Expect(k8sClient.Delete(ctx, agent)).To(Succeed())
+		imgFinishDeletion(ctx, agent)
+		Expect(imgUserApply(ctx, desired, "renamed")).To(Succeed())
+		imgStartAgent(ctx, workload.GetName(), wt, "renamed")
+		Expect(imgContainers(ctx, workload)).To(Equal(map[string]string{"renamed": imgAppImage}))
+		Expect(imgPodSpec(workload).Containers[0].VolumeMounts).To(HaveLen(1))
+	})
+
+	DescribeTable("does not write to the workload from a stale read",
+		func(name string, wt agentsv1beta.WorkloadType, change func(*corev1.PodSpec), deleteAgent bool) {
+			workload := imgWorkload(wt, name)
+			imgCreate(ctx, workload)
+			agent := imgAgent(name, name, wt)
+			if deleteAgent {
+				agent = imgStartAgent(ctx, name, wt, "app")
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(workload), workload)).To(Succeed())
+			}
+			stale := workload.DeepCopyObject().(client.Object)
+			change(imgPodSpec(workload))
+			Expect(k8sClient.Update(ctx, workload)).To(Succeed())
+			want := imgContainers(ctx, workload)
+
+			staleClient := &imgStaleReadClient{Client: k8sClient, stale: stale}
+			if deleteAgent {
+				Expect(k8sClient.Delete(ctx, agent)).To(Succeed())
+			} else {
+				s := corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Name: imgSecretName, Namespace: metav1.NamespaceDefault},
+					StringData: map[string]string{"lightrun_key": "k", "pinned_cert_hash": "h"},
+				}
+				Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, &s))).To(Succeed())
+				agent.Namespace = metav1.NamespaceDefault
+				Expect(k8sClient.Create(ctx, agent)).To(Succeed())
+				DeferCleanup(func(ctx context.Context) {
+					Expect(k8sClient.Delete(ctx, agent)).To(Succeed())
+					imgFinishDeletion(ctx, agent)
+				})
+			}
+			result, err := imgReconcile(ctx, staleClient, agent)
+			Expect(imgContainers(ctx, workload)).To(Equal(want))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.Requeue).To(BeTrue())
+		},
+		Entry("Deployment container rename", "img-stale-depl", agentsv1beta.WorkloadTypeDeployment,
+			func(s *corev1.PodSpec) { s.Containers[0].Name = "renamed" }, false),
+		Entry("StatefulSet container rename", "img-stale-sts", agentsv1beta.WorkloadTypeStatefulSet,
+			func(s *corev1.PodSpec) { s.Containers[0].Name = "renamed" }, false),
+		Entry("Deployment image bump during agent deletion", "img-stale-del-depl", agentsv1beta.WorkloadTypeDeployment,
+			func(s *corev1.PodSpec) { s.Containers[0].Image = "busybox:new" }, true),
+		Entry("StatefulSet image bump during agent deletion", "img-stale-del-sts", agentsv1beta.WorkloadTypeStatefulSet,
+			func(s *corev1.PodSpec) { s.Containers[0].Image = "busybox:new" }, true),
+	)
+
+	DescribeTable("does not change the workload when it is already patched",
+		func(name string, wt agentsv1beta.WorkloadType) {
+			workload := imgWorkload(wt, name)
+			imgCreate(ctx, workload)
+			agent := imgStartAgent(ctx, name, wt, "app")
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(workload), workload)).To(Succeed())
+			version := workload.GetResourceVersion()
+
+			result, err := imgReconcile(ctx, k8sClient, agent)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.Requeue).To(BeFalse())
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(workload), workload)).To(Succeed())
+			Expect(workload.GetResourceVersion()).To(Equal(version))
+		},
+		Entry("Deployment", "img-noop-depl", agentsv1beta.WorkloadTypeDeployment),
+		Entry("StatefulSet", "img-noop-sts", agentsv1beta.WorkloadTypeStatefulSet),
 	)
 })

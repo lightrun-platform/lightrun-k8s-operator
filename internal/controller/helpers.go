@@ -100,7 +100,7 @@ func (r *LightrunJavaAgentReconciler) releaseContainerImages(ctx context.Context
 	if err != nil || !released {
 		return err
 	}
-	patch := client.MergeFromWithOptions(workload.DeepCopyObject().(client.Object), client.MergeFromWithOptimisticLock{})
+	patch := optimisticMergeFrom(workload)
 	workload.SetManagedFields(managedFields)
 	if err := r.Patch(ctx, workload, patch); err != nil {
 		return err
@@ -109,32 +109,37 @@ func (r *LightrunJavaAgentReconciler) releaseContainerImages(ctx context.Context
 	return nil
 }
 
+func optimisticMergeFrom(obj client.Object) client.Patch {
+	return client.MergeFromWithOptions(obj.DeepCopyObject().(client.Object), client.MergeFromWithOptimisticLock{})
+}
+
+func appliedContainers(entry *metav1.ManagedFieldsEntry, fieldManager string) (map[string]interface{}, map[string]interface{}, error) {
+	if entry.Manager != fieldManager || entry.Operation != metav1.ManagedFieldsOperationApply || entry.Subresource != "" || entry.FieldsV1 == nil {
+		return nil, nil, nil
+	}
+	fields := map[string]interface{}{}
+	if err := json.Unmarshal(entry.FieldsV1.Raw, &fields); err != nil {
+		return nil, nil, err
+	}
+	value, _, err := unstructured.NestedFieldNoCopy(fields, "f:spec", "f:template", "f:spec", "f:containers")
+	if err != nil {
+		return nil, nil, err
+	}
+	containers, _ := value.(map[string]interface{})
+	return fields, containers, nil
+}
+
 func withoutContainerImages(managedFields []metav1.ManagedFieldsEntry, fieldManager string) ([]metav1.ManagedFieldsEntry, bool, error) {
 	result := make([]metav1.ManagedFieldsEntry, len(managedFields))
 	released := false
 	for i := range managedFields {
 		managedFields[i].DeepCopyInto(&result[i])
-		entry := &result[i]
-		if entry.Manager != fieldManager || entry.Operation != metav1.ManagedFieldsOperationApply || entry.Subresource != "" || entry.FieldsV1 == nil {
-			continue
-		}
-		fields := map[string]interface{}{}
-		if err := json.Unmarshal(entry.FieldsV1.Raw, &fields); err != nil {
-			return nil, false, err
-		}
-		containers, found, err := unstructured.NestedFieldNoCopy(fields, "f:spec", "f:template", "f:spec", "f:containers")
+		fields, containers, err := appliedContainers(&result[i], fieldManager)
 		if err != nil {
 			return nil, false, err
 		}
-		if !found {
-			continue
-		}
-		containerFields, ok := containers.(map[string]interface{})
-		if !ok {
-			continue
-		}
 		changed := false
-		for _, value := range containerFields {
+		for _, value := range containers {
 			container, ok := value.(map[string]interface{})
 			if !ok {
 				continue
@@ -147,12 +152,21 @@ func withoutContainerImages(managedFields []metav1.ManagedFieldsEntry, fieldMana
 		if !changed {
 			continue
 		}
-		if entry.FieldsV1.Raw, err = json.Marshal(fields); err != nil {
+		if result[i].FieldsV1.Raw, err = json.Marshal(fields); err != nil {
 			return nil, false, err
 		}
 		released = true
 	}
 	return result, released, nil
+}
+
+func (r *LightrunJavaAgentReconciler) workloadPatchError(ctx context.Context, instance *agentv1beta.LightrunJavaAgent, err error) (reconcile.Result, error) {
+	if apierrors.IsConflict(err) {
+		r.Log.V(1).Info("workload changed during reconcile, will retry", "lightrunJavaAgent", instance.Name)
+		return reconcile.Result{Requeue: true}, nil
+	}
+	r.Log.Error(err, "failed to patch workload", "lightrunJavaAgent", instance.Name)
+	return r.errorStatus(ctx, instance, err)
 }
 
 func (r *LightrunJavaAgentReconciler) addFinalizer(ctx context.Context, lightrunJavaAgent *agentv1beta.LightrunJavaAgent, finalizerName string) error {
