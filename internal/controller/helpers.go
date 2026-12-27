@@ -11,6 +11,7 @@ import (
 	agentv1beta "github.com/lightrun-platform/lightrun-k8s-operator/api/v1beta"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -158,6 +159,38 @@ func withoutContainerImages(managedFields []metav1.ManagedFieldsEntry, fieldMana
 		released = true
 	}
 	return result, released, nil
+}
+
+func (r *LightrunJavaAgentReconciler) unpatchDeselected(ctx context.Context, workload client.Object, podSpec *corev1.PodSpec, selector []string) error {
+	patch := optimisticMergeFrom(workload)
+	before := podSpec.DeepCopy()
+	for i := range podSpec.Containers {
+		if !containsString(selector, podSpec.Containers[i].Name) {
+			r.unpatchJavaToolEnv(workload.GetAnnotations(), &podSpec.Containers[i])
+		}
+	}
+	if equality.Semantic.DeepEqual(before, podSpec) {
+		return nil
+	}
+	return r.Patch(ctx, workload, patch)
+}
+
+func (r *LightrunJavaAgentReconciler) detachWorkload(ctx context.Context, workload client.Object, podSpec *corev1.PodSpec, kind, fieldManager string) error {
+	envPatch := optimisticMergeFrom(workload)
+	annotations := workload.GetAnnotations()
+	for i := range podSpec.Containers {
+		r.unpatchJavaToolEnv(annotations, &podSpec.Containers[i])
+	}
+	delete(annotations, annotationPatchedEnvName)
+	delete(annotations, annotationPatchedEnvValue)
+	if err := r.Patch(ctx, workload, envPatch); err != nil {
+		return err
+	}
+	empty := &unstructured.Unstructured{}
+	empty.SetGroupVersionKind(appsv1.SchemeGroupVersion.WithKind(kind))
+	empty.SetName(workload.GetName())
+	empty.SetNamespace(workload.GetNamespace())
+	return r.Patch(ctx, empty, client.Apply, client.FieldOwner(fieldManager), client.ForceOwnership)
 }
 
 func (r *LightrunJavaAgentReconciler) workloadPatchError(ctx context.Context, instance *agentv1beta.LightrunJavaAgent, err error) (reconcile.Result, error) {

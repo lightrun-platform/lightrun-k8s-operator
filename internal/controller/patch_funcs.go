@@ -27,8 +27,10 @@ const (
 	annotationAgentName       = "lightrun.com/lightrunjavaagent"
 )
 
+var errNoMatchingContainer = errors.New("unable to find matching container to patch")
+
 func (r *LightrunJavaAgentReconciler) createAgentConfig(lightrunJavaAgent *agentv1beta.LightrunJavaAgent) (corev1.ConfigMap, error) {
-	agentMetadata := metadata
+	agentMetadata := AgentMetadata{}
 	populateTags(lightrunJavaAgent.Spec.AgentTags, lightrunJavaAgent.Spec.AgentName, &agentMetadata)
 	jsonString, err := json.Marshal(agentMetadata)
 	if err != nil {
@@ -201,7 +203,7 @@ func (r *LightrunJavaAgentReconciler) patchAppContainers(lightrunJavaAgent *agen
 		}
 	}
 	if !found {
-		return errors.New("unable to find matching container to patch")
+		return errNoMatchingContainer
 	}
 	return nil
 }
@@ -243,7 +245,7 @@ func (r *LightrunJavaAgentReconciler) unpatchJavaToolEnv(deplAnnotations map[str
 	}
 
 	envVarIndex := findEnvVarIndex(patchedEnv, container.Env)
-	if envVarIndex != -1 {
+	if envVarIndex != -1 && strings.Contains(container.Env[envVarIndex].Value, patchedEnvValue) {
 		value := strings.ReplaceAll(container.Env[envVarIndex].Value, patchedEnvValue, "")
 		value = strings.TrimSpace(value)
 		if value == "" {
@@ -412,7 +414,7 @@ func (r *LightrunJavaAgentReconciler) patchStatefulSetAppContainers(lightrunJava
 		}
 	}
 	if !found {
-		return errors.New("unable to find matching container to patch")
+		return errNoMatchingContainer
 	}
 	return nil
 }

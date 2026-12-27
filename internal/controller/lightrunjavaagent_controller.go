@@ -170,40 +170,8 @@ func (r *LightrunJavaAgentReconciler) reconcileDeployment(ctx context.Context, l
 		if containsString(lightrunJavaAgent.ObjectMeta.Finalizers, finalizerName) {
 			log.Info("Unpatching deployment", "Deployment", originalDeployment.Name)
 
-			// Remove agent from JAVA_TOOL_OPTIONS. Client side patch
-			clientSidePatch := optimisticMergeFrom(originalDeployment)
-			for i, container := range originalDeployment.Spec.Template.Spec.Containers {
-				for _, targetContainer := range lightrunJavaAgent.Spec.ContainerSelector {
-					if targetContainer == container.Name {
-						r.unpatchJavaToolEnv(originalDeployment.Annotations, &originalDeployment.Spec.Template.Spec.Containers[i])
-					}
-				}
-
-			}
-			delete(originalDeployment.Annotations, annotationPatchedEnvName)
-			delete(originalDeployment.Annotations, annotationPatchedEnvValue)
-			err = r.Patch(ctx, originalDeployment, clientSidePatch)
-			if err != nil {
+			if err = r.detachWorkload(ctx, originalDeployment, &originalDeployment.Spec.Template.Spec, "Deployment", fieldManager); err != nil {
 				return r.workloadPatchError(ctx, lightrunJavaAgent, err)
-			}
-
-			// Remove Volumes and init container
-			emptyApplyConfig := appsv1ac.Deployment(deplNamespacedObj.Name, deplNamespacedObj.Namespace)
-			obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(emptyApplyConfig)
-			if err != nil {
-				log.Error(err, "failed to convert Deployment to unstructured")
-				return r.errorStatus(ctx, lightrunJavaAgent, err)
-			}
-			patch := &unstructured.Unstructured{
-				Object: obj,
-			}
-			err = r.Patch(ctx, patch, client.Apply, &client.PatchOptions{
-				FieldManager: fieldManager,
-				Force:        pointer.Bool(true),
-			})
-			if err != nil {
-				log.Error(err, "failed to unpatch deployment")
-				return r.errorStatus(ctx, lightrunJavaAgent, err)
 			}
 
 			// remove our finalizer from the list and update it.
@@ -261,9 +229,18 @@ func (r *LightrunJavaAgentReconciler) reconcileDeployment(ctx context.Context, l
 	// Server side apply
 	log.V(2).Info("Patching deployment, SSA", "Deployment", deploymentName, "LightunrJavaAgent", lightrunJavaAgent.Name)
 	err = r.patchDeployment(lightrunJavaAgent, secret, originalDeployment, deploymentApplyConfig, cmDataHash)
+	if errors.Is(err, errNoMatchingContainer) && originalDeployment.Annotations[annotationAgentName] == lightrunJavaAgent.Name {
+		if detachErr := r.detachWorkload(ctx, originalDeployment, &originalDeployment.Spec.Template.Spec, "Deployment", fieldManager); detachErr != nil {
+			return r.workloadPatchError(ctx, lightrunJavaAgent, detachErr)
+		}
+	}
 	if err != nil {
 		log.Error(err, "unable to patch deployment")
 		return r.errorStatus(ctx, lightrunJavaAgent, err)
+	}
+
+	if err = r.unpatchDeselected(ctx, originalDeployment, &originalDeployment.Spec.Template.Spec, lightrunJavaAgent.Spec.ContainerSelector); err != nil {
+		return r.workloadPatchError(ctx, lightrunJavaAgent, err)
 	}
 
 	deploymentApplyConfig.WithResourceVersion(originalDeployment.ResourceVersion)
@@ -359,58 +336,8 @@ func (r *LightrunJavaAgentReconciler) reconcileStatefulSet(ctx context.Context, 
 			// Volume and init container
 			log.Info("Unpatching StatefulSet", "StatefulSet", lightrunJavaAgent.Spec.WorkloadName)
 
-			originalStatefulSet = &appsv1.StatefulSet{}
-			err = r.Get(ctx, stsNamespacedObj, originalStatefulSet)
-			if err != nil {
-				if client.IgnoreNotFound(err) == nil {
-					log.Info("StatefulSet not found", "StatefulSet", lightrunJavaAgent.Spec.WorkloadName)
-					// remove our finalizer from the list and update it.
-					log.Info("Removing finalizer")
-					err = r.removeFinalizer(ctx, lightrunJavaAgent, finalizerName)
-					if err != nil {
-						return r.errorStatus(ctx, lightrunJavaAgent, err)
-					}
-					// Successfully removed finalizer and nothing to restore
-					return r.successStatus(ctx, lightrunJavaAgent, reconcileTypeReady)
-				}
-				log.Error(err, "unable to unpatch statefulset", "StatefulSet", lightrunJavaAgent.Spec.WorkloadName)
-				return r.errorStatus(ctx, lightrunJavaAgent, err)
-			}
-
-			// Revert environment variable modifications
-			clientSidePatch := optimisticMergeFrom(originalStatefulSet)
-			for i, container := range originalStatefulSet.Spec.Template.Spec.Containers {
-				for _, targetContainer := range lightrunJavaAgent.Spec.ContainerSelector {
-					if targetContainer == container.Name {
-						r.unpatchJavaToolEnv(originalStatefulSet.Annotations, &originalStatefulSet.Spec.Template.Spec.Containers[i])
-					}
-				}
-			}
-			delete(originalStatefulSet.Annotations, annotationPatchedEnvName)
-			delete(originalStatefulSet.Annotations, annotationPatchedEnvValue)
-			delete(originalStatefulSet.Annotations, annotationAgentName)
-			err = r.Patch(ctx, originalStatefulSet, clientSidePatch)
-			if err != nil {
+			if err = r.detachWorkload(ctx, originalStatefulSet, &originalStatefulSet.Spec.Template.Spec, "StatefulSet", fieldManager); err != nil {
 				return r.workloadPatchError(ctx, lightrunJavaAgent, err)
-			}
-
-			// Remove Volumes and init container
-			emptyApplyConfig := appsv1ac.StatefulSet(stsNamespacedObj.Name, stsNamespacedObj.Namespace)
-			obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(emptyApplyConfig)
-			if err != nil {
-				log.Error(err, "failed to convert StatefulSet to unstructured")
-				return r.errorStatus(ctx, lightrunJavaAgent, err)
-			}
-			patch := &unstructured.Unstructured{
-				Object: obj,
-			}
-			err = r.Patch(ctx, patch, client.Apply, &client.PatchOptions{
-				FieldManager: fieldManager,
-				Force:        pointer.Bool(true),
-			})
-			if err != nil {
-				log.Error(err, "failed to unpatch statefulset")
-				return r.errorStatus(ctx, lightrunJavaAgent, err)
 			}
 
 			// remove our finalizer from the list and update it.
@@ -490,9 +417,18 @@ func (r *LightrunJavaAgentReconciler) reconcileStatefulSet(ctx context.Context, 
 	// Server side apply for StatefulSet changes
 	log.V(2).Info("Patching StatefulSet", "StatefulSet", lightrunJavaAgent.Spec.WorkloadName, "LightunrJavaAgent", lightrunJavaAgent.Name)
 	err = r.patchStatefulSet(lightrunJavaAgent, secret, originalStatefulSet, statefulSetApplyConfig, cmDataHash)
+	if errors.Is(err, errNoMatchingContainer) && originalStatefulSet.Annotations[annotationAgentName] == lightrunJavaAgent.Name {
+		if detachErr := r.detachWorkload(ctx, originalStatefulSet, &originalStatefulSet.Spec.Template.Spec, "StatefulSet", fieldManager); detachErr != nil {
+			return r.workloadPatchError(ctx, lightrunJavaAgent, detachErr)
+		}
+	}
 	if err != nil {
 		log.Error(err, "failed to patch statefulset")
 		return r.errorStatus(ctx, lightrunJavaAgent, err)
+	}
+
+	if err = r.unpatchDeselected(ctx, originalStatefulSet, &originalStatefulSet.Spec.Template.Spec, lightrunJavaAgent.Spec.ContainerSelector); err != nil {
+		return r.workloadPatchError(ctx, lightrunJavaAgent, err)
 	}
 
 	statefulSetApplyConfig.WithResourceVersion(originalStatefulSet.ResourceVersion)

@@ -240,6 +240,46 @@ func imgStartAgent(ctx context.Context, name string, wt agentsv1beta.WorkloadTyp
 	return agent
 }
 
+type imgApplyHookClient struct {
+	client.Client
+	before func()
+	after  func()
+}
+
+func (c *imgApplyHookClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	isWorkloadApply := patch.Type() == types.ApplyPatchType && obj.GetObjectKind().GroupVersionKind().Group == appsv1.GroupName
+	if isWorkloadApply && c.before != nil {
+		c.before()
+	}
+	err := c.Client.Patch(ctx, obj, patch, opts...)
+	if isWorkloadApply && c.after != nil {
+		c.after()
+	}
+	return err
+}
+
+func imgSelect(ctx context.Context, agent *agentsv1beta.LightrunJavaAgent, selector ...string) {
+	GinkgoHelper()
+	Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(agent), agent)).To(Succeed())
+	agent.Spec.ContainerSelector = selector
+	Expect(k8sClient.Update(ctx, agent)).To(Succeed())
+}
+
+func imgExpectDetached(ctx context.Context, workload client.Object) {
+	GinkgoHelper()
+	imgContainers(ctx, workload)
+	spec := imgPodSpec(workload)
+	Expect(spec.InitContainers).To(BeEmpty())
+	Expect(spec.Volumes).To(BeEmpty())
+	for _, c := range spec.Containers {
+		Expect(c.VolumeMounts).To(BeEmpty())
+		Expect(c.Env).To(BeEmpty())
+	}
+	for _, annotation := range []string{annotationAgentName, annotationPatchedEnvName, annotationPatchedEnvValue} {
+		Expect(workload.GetAnnotations()).NotTo(HaveKey(annotation))
+	}
+}
+
 func imgOwners(managedFields []metav1.ManagedFieldsEntry) []string {
 	owners := []string{}
 	for _, mf := range managedFields {
@@ -533,5 +573,115 @@ var _ = Describe("Application container image ownership", func() {
 		},
 		Entry("Deployment", "img-noop-depl", agentsv1beta.WorkloadTypeDeployment),
 		Entry("StatefulSet", "img-noop-sts", agentsv1beta.WorkloadTypeStatefulSet),
+	)
+
+	DescribeTable("allows a container rename after the selector is changed first",
+		func(name string, wt agentsv1beta.WorkloadType) {
+			workload := imgWorkload(wt, name)
+			desired := workload.DeepCopyObject().(client.Object)
+			Expect(imgUserApply(ctx, desired, "app")).To(Succeed())
+			DeferCleanup(func(ctx context.Context) { Expect(k8sClient.Delete(ctx, workload)).To(Succeed()) })
+			agent := imgStartAgent(ctx, name, wt, "app")
+
+			imgSelect(ctx, agent, "renamed")
+			_, err := imgReconcile(ctx, k8sClient, agent)
+			Expect(err).To(MatchError(errNoMatchingContainer))
+			Expect(imgContainers(ctx, workload)).To(Equal(map[string]string{"app": imgAppImage}))
+			imgExpectDetached(ctx, workload)
+
+			Expect(imgUserApply(ctx, desired, "renamed")).To(Succeed())
+			_, err = imgReconcile(ctx, k8sClient, agent)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(imgContainers(ctx, workload)).To(Equal(map[string]string{"renamed": imgAppImage}))
+			Expect(imgPodSpec(workload).Containers[0].VolumeMounts).To(HaveLen(1))
+			Expect(imgPodSpec(workload).Containers[0].Env).To(HaveLen(1))
+		},
+		Entry("Deployment", "img-select-depl", agentsv1beta.WorkloadTypeDeployment),
+		Entry("StatefulSet", "img-select-sts", agentsv1beta.WorkloadTypeStatefulSet),
+	)
+
+	DescribeTable("does not touch a workload it never patched when no container matches",
+		func(name string, wt agentsv1beta.WorkloadType) {
+			workload := imgWorkload(wt, name)
+			imgPodSpec(workload).Containers[0].Env = []corev1.EnvVar{{Name: "JAVA_TOOL_OPTIONS", Value: "-Dkeep=true"}}
+			imgCreate(ctx, workload)
+			version := workload.GetResourceVersion()
+			agent := imgAgent(name, name, wt)
+			agent.Namespace = metav1.NamespaceDefault
+			agent.Spec.ContainerSelector = []string{"missing"}
+			s := corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: imgSecretName, Namespace: metav1.NamespaceDefault},
+				StringData: map[string]string{"lightrun_key": "k", "pinned_cert_hash": "h"},
+			}
+			Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, &s))).To(Succeed())
+			Expect(k8sClient.Create(ctx, agent)).To(Succeed())
+			DeferCleanup(func(ctx context.Context) {
+				Expect(k8sClient.Delete(ctx, agent)).To(Succeed())
+				imgFinishDeletion(ctx, agent)
+			})
+
+			_, err := imgReconcile(ctx, k8sClient, agent)
+			Expect(err).To(MatchError(errNoMatchingContainer))
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(workload), workload)).To(Succeed())
+			Expect(workload.GetResourceVersion()).To(Equal(version))
+		},
+		Entry("Deployment", "img-never-depl", agentsv1beta.WorkloadTypeDeployment),
+		Entry("StatefulSet", "img-never-sts", agentsv1beta.WorkloadTypeStatefulSet),
+	)
+
+	DescribeTable("removes the agent env var from a container that is no longer selected",
+		func(name string, wt agentsv1beta.WorkloadType) {
+			workload := imgWorkload(wt, name)
+			spec := imgPodSpec(workload)
+			spec.Containers = append(spec.Containers, corev1.Container{Name: "side", Image: imgAppImage})
+			imgCreate(ctx, workload)
+			agent := imgStartAgent(ctx, name, wt, "app", "side")
+
+			imgSelect(ctx, agent, "side")
+			applies := 0
+			_, err := imgReconcile(ctx, &imgApplyHookClient{Client: k8sClient, before: func() {
+				applies++
+				imgContainers(ctx, workload)
+				Expect(imgPodSpec(workload).Containers[0].Env).To(BeEmpty())
+				Expect(imgPodSpec(workload).Containers[0].VolumeMounts).To(HaveLen(1))
+			}}, agent)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(applies).To(Equal(1))
+			imgContainers(ctx, workload)
+			app, side := imgPodSpec(workload).Containers[0], imgPodSpec(workload).Containers[1]
+			Expect(app.VolumeMounts).To(BeEmpty())
+			Expect(app.Env).To(BeEmpty())
+			Expect(side.VolumeMounts).To(HaveLen(1))
+			Expect(side.Env).To(HaveLen(1))
+		},
+		Entry("Deployment", "img-deselect-depl", agentsv1beta.WorkloadTypeDeployment),
+		Entry("StatefulSet", "img-deselect-sts", agentsv1beta.WorkloadTypeStatefulSet),
+	)
+
+	DescribeTable("keeps an image changed between the apply and the env patch",
+		func(name string, wt agentsv1beta.WorkloadType) {
+			workload := imgWorkload(wt, name)
+			imgCreate(ctx, workload)
+			agent := imgStartAgent(ctx, name, wt, "app")
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(agent), agent)).To(Succeed())
+			agent.Spec.AgentCliFlags = "--changed"
+			Expect(k8sClient.Update(ctx, agent)).To(Succeed())
+
+			result, err := imgReconcile(ctx, &imgApplyHookClient{Client: k8sClient, after: func() {
+				imgContainers(ctx, workload)
+				imgPodSpec(workload).Containers[0].Image = "busybox:new"
+				Expect(k8sClient.Update(ctx, workload)).To(Succeed())
+			}}, agent)
+			Expect(imgContainers(ctx, workload)).To(Equal(map[string]string{"app": "busybox:new"}))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.Requeue).To(BeTrue())
+
+			_, err = imgReconcile(ctx, k8sClient, agent)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(imgContainers(ctx, workload)).To(Equal(map[string]string{"app": "busybox:new"}))
+			Expect(imgPodSpec(workload).Containers[0].Env[0].Value).To(HaveSuffix("--changed"))
+		},
+		Entry("Deployment", "img-race-depl", agentsv1beta.WorkloadTypeDeployment),
+		Entry("StatefulSet", "img-race-sts", agentsv1beta.WorkloadTypeStatefulSet),
 	)
 })
