@@ -23,6 +23,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	appsv1ac "k8s.io/client-go/applyconfigurations/apps/v1"
@@ -126,6 +127,14 @@ func (r *LightrunJavaAgentReconciler) reconcileDeployment(ctx context.Context, l
 	if oldLrjaName, ok := originalDeployment.Annotations[annotationAgentName]; ok && oldLrjaName != lightrunJavaAgent.Name {
 		log.Error(err, "Deployment already patched by LightrunJavaAgent", "Existing LightrunJavaAgent", oldLrjaName)
 		return r.errorStatus(ctx, lightrunJavaAgent, errors.New("deployment already patched: "+deploymentName))
+	}
+
+	if err = r.releaseContainerImages(ctx, originalDeployment, fieldManager); err != nil {
+		if apierrors.IsConflict(err) {
+			return ctrl.Result{Requeue: true}, nil
+		}
+		log.Error(err, "failed to release ownership of the deployment container images")
+		return r.errorStatus(ctx, lightrunJavaAgent, err)
 	}
 
 	deploymentApplyConfig, err := appsv1ac.ExtractDeployment(originalDeployment, fieldManager)
@@ -352,6 +361,14 @@ func (r *LightrunJavaAgentReconciler) reconcileStatefulSet(ctx context.Context, 
 			log.Error(err, "unable to fetch statefulset")
 			return r.errorStatus(ctx, lightrunJavaAgent, err)
 		}
+	}
+
+	if err = r.releaseContainerImages(ctx, originalStatefulSet, fieldManager); err != nil {
+		if apierrors.IsConflict(err) {
+			return ctrl.Result{Requeue: true}, nil
+		}
+		log.Error(err, "failed to release ownership of the statefulset container images")
+		return r.errorStatus(ctx, lightrunJavaAgent, err)
 	}
 
 	// Check if this LightrunJavaAgent is being deleted

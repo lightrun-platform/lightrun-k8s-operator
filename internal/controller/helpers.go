@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"hash/fnv"
 	"sort"
@@ -13,6 +14,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
@@ -91,6 +93,66 @@ func (r *LightrunJavaAgentReconciler) mapSecretToAgent(ctx context.Context, obj 
 		}
 	}
 	return requests
+}
+
+func (r *LightrunJavaAgentReconciler) releaseContainerImages(ctx context.Context, workload client.Object, fieldManager string) error {
+	managedFields, released, err := withoutContainerImages(workload.GetManagedFields(), fieldManager)
+	if err != nil || !released {
+		return err
+	}
+	patch := client.MergeFromWithOptions(workload.DeepCopyObject().(client.Object), client.MergeFromWithOptimisticLock{})
+	workload.SetManagedFields(managedFields)
+	if err := r.Patch(ctx, workload, patch); err != nil {
+		return err
+	}
+	r.Log.Info("Released ownership of application container images", "name", workload.GetName(), "namespace", workload.GetNamespace(), "fieldManager", fieldManager)
+	return nil
+}
+
+func withoutContainerImages(managedFields []metav1.ManagedFieldsEntry, fieldManager string) ([]metav1.ManagedFieldsEntry, bool, error) {
+	result := make([]metav1.ManagedFieldsEntry, len(managedFields))
+	released := false
+	for i := range managedFields {
+		managedFields[i].DeepCopyInto(&result[i])
+		entry := &result[i]
+		if entry.Manager != fieldManager || entry.Operation != metav1.ManagedFieldsOperationApply || entry.Subresource != "" || entry.FieldsV1 == nil {
+			continue
+		}
+		fields := map[string]interface{}{}
+		if err := json.Unmarshal(entry.FieldsV1.Raw, &fields); err != nil {
+			return nil, false, err
+		}
+		containers, found, err := unstructured.NestedFieldNoCopy(fields, "f:spec", "f:template", "f:spec", "f:containers")
+		if err != nil {
+			return nil, false, err
+		}
+		if !found {
+			continue
+		}
+		containerFields, ok := containers.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		changed := false
+		for _, value := range containerFields {
+			container, ok := value.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			if _, owned := container["f:image"]; owned {
+				delete(container, "f:image")
+				changed = true
+			}
+		}
+		if !changed {
+			continue
+		}
+		if entry.FieldsV1.Raw, err = json.Marshal(fields); err != nil {
+			return nil, false, err
+		}
+		released = true
+	}
+	return result, released, nil
 }
 
 func (r *LightrunJavaAgentReconciler) addFinalizer(ctx context.Context, lightrunJavaAgent *agentv1beta.LightrunJavaAgent, finalizerName string) error {
