@@ -400,6 +400,7 @@ func (r *LightrunJavaAgentReconciler) patchStatefulSetAppContainers(lightrunJava
 		for _, targetContainer := range lightrunJavaAgent.Spec.ContainerSelector {
 			if targetContainer == container.Name {
 				found = true
+				// Its owner renamed or removed it, and only our fields keep it. Leaving it out of the apply removes it.
 				if container.Image == "" {
 					continue
 				}

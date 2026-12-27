@@ -97,6 +97,7 @@ func (r *LightrunJavaAgentReconciler) mapSecretToAgent(ctx context.Context, obj 
 	return requests
 }
 
+// releaseContainerImages gives up image ownership taken by older versions. Without this, an apply that omits the image would delete it.
 func (r *LightrunJavaAgentReconciler) releaseContainerImages(ctx context.Context, workload client.Object, fieldManager string) error {
 	containersPath := []string{"f:spec", "f:template", "f:spec", "f:containers"}
 	patch := optimisticMergeFrom(workload)
@@ -141,6 +142,7 @@ func optimisticMergeFrom(obj client.Object) client.Patch {
 	return client.StrategicMergeFrom(obj.DeepCopyObject().(client.Object), client.MergeFromWithOptimisticLock{})
 }
 
+// unpatchDeselected must run before the apply that removes the volume mount, because the JVM does not start if -agentpath points to a missing file.
 func (r *LightrunJavaAgentReconciler) unpatchDeselected(ctx context.Context, workload client.Object, podSpec *corev1.PodSpec, selector []string) error {
 	patch := optimisticMergeFrom(workload)
 	before := podSpec.DeepCopy()
@@ -155,6 +157,7 @@ func (r *LightrunJavaAgentReconciler) unpatchDeselected(ctx context.Context, wor
 	return r.Patch(ctx, workload, patch)
 }
 
+// detachWorkload removes the env var with a patch and everything else with an empty apply, which drops all fields we own.
 func (r *LightrunJavaAgentReconciler) detachWorkload(ctx context.Context, workload client.Object, podSpec *corev1.PodSpec, kind, fieldManager string) error {
 	envPatch := optimisticMergeFrom(workload)
 	annotations := workload.GetAnnotations()
