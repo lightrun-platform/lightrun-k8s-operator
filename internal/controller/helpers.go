@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"hash/fnv"
+	"slices"
 	"sort"
 	"time"
 
@@ -97,11 +98,36 @@ func (r *LightrunJavaAgentReconciler) mapSecretToAgent(ctx context.Context, obj 
 }
 
 func (r *LightrunJavaAgentReconciler) releaseContainerImages(ctx context.Context, workload client.Object, fieldManager string) error {
-	managedFields, released, err := withoutContainerImages(workload.GetManagedFields(), fieldManager)
-	if err != nil || !released {
-		return err
-	}
+	containersPath := []string{"f:spec", "f:template", "f:spec", "f:containers"}
 	patch := optimisticMergeFrom(workload)
+	managedFields := workload.GetManagedFields()
+	released := false
+	for i, entry := range managedFields {
+		if entry.Manager != fieldManager || entry.Operation != metav1.ManagedFieldsOperationApply || entry.FieldsV1 == nil {
+			continue
+		}
+		fields := map[string]interface{}{}
+		if err := json.Unmarshal(entry.FieldsV1.Raw, &fields); err != nil {
+			return err
+		}
+		containers, _, err := unstructured.NestedMap(fields, containersPath...)
+		if err != nil {
+			return err
+		}
+		for name := range containers {
+			imagePath := append(slices.Clone(containersPath), name, "f:image")
+			if _, owned, _ := unstructured.NestedFieldNoCopy(fields, imagePath...); owned {
+				unstructured.RemoveNestedField(fields, imagePath...)
+				released = true
+			}
+		}
+		if managedFields[i].FieldsV1.Raw, err = json.Marshal(fields); err != nil {
+			return err
+		}
+	}
+	if !released {
+		return nil
+	}
 	workload.SetManagedFields(managedFields)
 	if err := r.Patch(ctx, workload, patch); err != nil {
 		return err
@@ -113,53 +139,6 @@ func (r *LightrunJavaAgentReconciler) releaseContainerImages(ctx context.Context
 func optimisticMergeFrom(obj client.Object) client.Patch {
 	// A JSON merge patch replaces the whole containers list and drops fields this client version does not know.
 	return client.StrategicMergeFrom(obj.DeepCopyObject().(client.Object), client.MergeFromWithOptimisticLock{})
-}
-
-func appliedContainers(entry *metav1.ManagedFieldsEntry, fieldManager string) (map[string]interface{}, map[string]interface{}, error) {
-	if entry.Manager != fieldManager || entry.Operation != metav1.ManagedFieldsOperationApply || entry.Subresource != "" || entry.FieldsV1 == nil {
-		return nil, nil, nil
-	}
-	fields := map[string]interface{}{}
-	if err := json.Unmarshal(entry.FieldsV1.Raw, &fields); err != nil {
-		return nil, nil, err
-	}
-	value, _, err := unstructured.NestedFieldNoCopy(fields, "f:spec", "f:template", "f:spec", "f:containers")
-	if err != nil {
-		return nil, nil, err
-	}
-	containers, _ := value.(map[string]interface{})
-	return fields, containers, nil
-}
-
-func withoutContainerImages(managedFields []metav1.ManagedFieldsEntry, fieldManager string) ([]metav1.ManagedFieldsEntry, bool, error) {
-	result := make([]metav1.ManagedFieldsEntry, len(managedFields))
-	released := false
-	for i := range managedFields {
-		managedFields[i].DeepCopyInto(&result[i])
-		fields, containers, err := appliedContainers(&result[i], fieldManager)
-		if err != nil {
-			return nil, false, err
-		}
-		changed := false
-		for _, value := range containers {
-			container, ok := value.(map[string]interface{})
-			if !ok {
-				continue
-			}
-			if _, owned := container["f:image"]; owned {
-				delete(container, "f:image")
-				changed = true
-			}
-		}
-		if !changed {
-			continue
-		}
-		if result[i].FieldsV1.Raw, err = json.Marshal(fields); err != nil {
-			return nil, false, err
-		}
-		released = true
-	}
-	return result, released, nil
 }
 
 func (r *LightrunJavaAgentReconciler) unpatchDeselected(ctx context.Context, workload client.Object, podSpec *corev1.PodSpec, selector []string) error {
