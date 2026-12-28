@@ -108,9 +108,19 @@ func (r *LightrunJavaAgentReconciler) removeFinalizer(ctx context.Context, light
 }
 
 func (r *LightrunJavaAgentReconciler) successStatus(ctx context.Context, instance *agentv1beta.LightrunJavaAgent, reconcileType string) (reconcile.Result, error) {
+	now := metav1.Now()
+	if existingFailed := meta.FindStatusCondition(instance.Status.Conditions, reconcileTypeNotProgressing); existingFailed != nil && existingFailed.Status == metav1.ConditionTrue {
+		SetStatusCondition(&instance.Status.Conditions, metav1.Condition{
+			Type:               reconcileTypeNotProgressing,
+			LastTransitionTime: now,
+			ObservedGeneration: instance.GetGeneration(),
+			Reason:             "reconcileSucceeded",
+			Status:             metav1.ConditionFalse,
+		})
+	}
 	condition := metav1.Condition{
 		Type:               reconcileType,
-		LastTransitionTime: metav1.Now(),
+		LastTransitionTime: now,
 		ObservedGeneration: instance.GetGeneration(),
 		Reason:             "reconcileSucceeded",
 		Status:             metav1.ConditionTrue,
@@ -132,10 +142,20 @@ func (r *LightrunJavaAgentReconciler) successStatus(ctx context.Context, instanc
 }
 
 func (r *LightrunJavaAgentReconciler) errorStatus(ctx context.Context, instance *agentv1beta.LightrunJavaAgent, origError error) (reconcile.Result, error) {
-
+	now := metav1.Now()
+	if existingReady := meta.FindStatusCondition(instance.Status.Conditions, reconcileTypeReady); existingReady != nil && existingReady.Status == metav1.ConditionTrue {
+		SetStatusCondition(&instance.Status.Conditions, metav1.Condition{
+			Type:               reconcileTypeReady,
+			LastTransitionTime: now,
+			Message:            origError.Error(),
+			ObservedGeneration: instance.GetGeneration(),
+			Reason:             "reconcileFailed",
+			Status:             metav1.ConditionFalse,
+		})
+	}
 	condition := metav1.Condition{
 		Type:               reconcileTypeNotProgressing,
-		LastTransitionTime: metav1.Now(),
+		LastTransitionTime: now,
 		Message:            origError.Error(),
 		ObservedGeneration: instance.GetGeneration(),
 		Reason:             "reconcileFailed",
@@ -161,12 +181,19 @@ func (r *LightrunJavaAgentReconciler) findLastConditionType(conditions *[]metav1
 	index := -1
 	var ts metav1.Time
 	for i, cond := range *conditions {
-		if index == -1 {
-			index = i
-			ts = cond.LastTransitionTime
+		if cond.Status != metav1.ConditionTrue {
 			continue
 		}
-		if ts.Before(&cond.LastTransitionTime) {
+		if index == -1 || ts.Before(&cond.LastTransitionTime) {
+			ts = cond.LastTransitionTime
+			index = i
+		}
+	}
+	if index != -1 {
+		return (*conditions)[index].Type
+	}
+	for i, cond := range *conditions {
+		if index == -1 || ts.Before(&cond.LastTransitionTime) {
 			ts = cond.LastTransitionTime
 			index = i
 		}
