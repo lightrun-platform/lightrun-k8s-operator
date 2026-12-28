@@ -129,7 +129,7 @@ func (r *LightrunJavaAgentReconciler) reconcileDeployment(ctx context.Context, l
 		return r.errorStatus(ctx, lightrunJavaAgent, errors.New("deployment already patched: "+deploymentName))
 	}
 
-	if err = r.releaseContainerImages(ctx, originalDeployment, fieldManager); err != nil {
+	if err = r.releaseContainers(ctx, originalDeployment, fieldManager); err != nil {
 		return r.workloadPatchError(ctx, lightrunJavaAgent, err)
 	}
 
@@ -174,7 +174,7 @@ func (r *LightrunJavaAgentReconciler) reconcileDeployment(ctx context.Context, l
 		if containsString(lightrunJavaAgent.ObjectMeta.Finalizers, finalizerName) {
 			log.Info("Unpatching deployment", "Deployment", originalDeployment.Name)
 
-			if err = r.detachWorkload(ctx, originalDeployment, &originalDeployment.Spec.Template.Spec, "Deployment", fieldManager); err != nil {
+			if err = r.detachWorkload(ctx, originalDeployment, &originalDeployment.Spec.Template.Spec, lightrunJavaAgent.Spec.InitContainer, "Deployment", fieldManager); err != nil {
 				return r.workloadPatchError(ctx, lightrunJavaAgent, err)
 			}
 
@@ -232,23 +232,14 @@ func (r *LightrunJavaAgentReconciler) reconcileDeployment(ctx context.Context, l
 
 	// Server side apply
 	log.V(2).Info("Patching deployment, SSA", "Deployment", deploymentName, "LightunrJavaAgent", lightrunJavaAgent.Name)
-	err = r.patchDeployment(lightrunJavaAgent, secret, originalDeployment, deploymentApplyConfig, cmDataHash)
-	if errors.Is(err, errNoMatchingContainer) && originalDeployment.Annotations[annotationAgentName] == lightrunJavaAgent.Name {
-		if detachErr := r.detachWorkload(ctx, originalDeployment, &originalDeployment.Spec.Template.Spec, "Deployment", fieldManager); detachErr != nil {
-			return r.workloadPatchError(ctx, lightrunJavaAgent, detachErr)
-		}
+	if !hasSelectedContainer(&originalDeployment.Spec.Template.Spec, lightrunJavaAgent.Spec.ContainerSelector) {
+		log.Error(errNoMatchingContainer, "unable to patch deployment")
+		return r.errorStatus(ctx, lightrunJavaAgent, errNoMatchingContainer)
 	}
-	if err != nil {
-		log.Error(err, "unable to patch deployment")
-		return r.errorStatus(ctx, lightrunJavaAgent, err)
-	}
-
-	if err = r.unpatchDeselected(ctx, originalDeployment, &originalDeployment.Spec.Template.Spec, lightrunJavaAgent.Spec.ContainerSelector); err != nil {
+	if err = r.unpatchContainers(ctx, originalDeployment, &originalDeployment.Spec.Template.Spec, lightrunJavaAgent.Spec.ContainerSelector, lightrunJavaAgent.Spec.InitContainer); err != nil {
 		return r.workloadPatchError(ctx, lightrunJavaAgent, err)
 	}
-
-	// Fail with a conflict if the cached object is outdated, so we do not re-add a container that was just renamed.
-	deploymentApplyConfig.WithResourceVersion(originalDeployment.ResourceVersion)
+	r.patchDeployment(lightrunJavaAgent, secret, deploymentApplyConfig, cmDataHash)
 	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(deploymentApplyConfig)
 	if err != nil {
 		log.Error(err, "failed to convert Deployment to unstructured")
@@ -283,6 +274,7 @@ func (r *LightrunJavaAgentReconciler) reconcileDeployment(ctx context.Context, l
 					log.Error(err, "failed to patch "+lightrunJavaAgent.Spec.AgentEnvVarName)
 					return r.errorStatus(ctx, lightrunJavaAgent, err)
 				}
+				addVolumeMount(&originalDeployment.Spec.Template.Spec.Containers[i], lightrunJavaAgent.Spec.InitContainer.SharedVolumeName, lightrunJavaAgent.Spec.InitContainer.SharedVolumeMountPath)
 			}
 		}
 	}
@@ -338,7 +330,7 @@ func (r *LightrunJavaAgentReconciler) reconcileStatefulSet(ctx context.Context, 
 		return r.errorStatus(ctx, lightrunJavaAgent, errors.New("statefulset :"+statefulSetName+" already patched"))
 	}
 
-	if err = r.releaseContainerImages(ctx, originalStatefulSet, fieldManager); err != nil {
+	if err = r.releaseContainers(ctx, originalStatefulSet, fieldManager); err != nil {
 		return r.workloadPatchError(ctx, lightrunJavaAgent, err)
 	}
 
@@ -352,7 +344,7 @@ func (r *LightrunJavaAgentReconciler) reconcileStatefulSet(ctx context.Context, 
 			// Volume and init container
 			log.Info("Unpatching StatefulSet", "StatefulSet", lightrunJavaAgent.Spec.WorkloadName)
 
-			if err = r.detachWorkload(ctx, originalStatefulSet, &originalStatefulSet.Spec.Template.Spec, "StatefulSet", fieldManager); err != nil {
+			if err = r.detachWorkload(ctx, originalStatefulSet, &originalStatefulSet.Spec.Template.Spec, lightrunJavaAgent.Spec.InitContainer, "StatefulSet", fieldManager); err != nil {
 				return r.workloadPatchError(ctx, lightrunJavaAgent, err)
 			}
 
@@ -426,23 +418,14 @@ func (r *LightrunJavaAgentReconciler) reconcileStatefulSet(ctx context.Context, 
 
 	// Server side apply for StatefulSet changes
 	log.V(2).Info("Patching StatefulSet", "StatefulSet", lightrunJavaAgent.Spec.WorkloadName, "LightunrJavaAgent", lightrunJavaAgent.Name)
-	err = r.patchStatefulSet(lightrunJavaAgent, secret, originalStatefulSet, statefulSetApplyConfig, cmDataHash)
-	if errors.Is(err, errNoMatchingContainer) && originalStatefulSet.Annotations[annotationAgentName] == lightrunJavaAgent.Name {
-		if detachErr := r.detachWorkload(ctx, originalStatefulSet, &originalStatefulSet.Spec.Template.Spec, "StatefulSet", fieldManager); detachErr != nil {
-			return r.workloadPatchError(ctx, lightrunJavaAgent, detachErr)
-		}
+	if !hasSelectedContainer(&originalStatefulSet.Spec.Template.Spec, lightrunJavaAgent.Spec.ContainerSelector) {
+		log.Error(errNoMatchingContainer, "failed to patch statefulset")
+		return r.errorStatus(ctx, lightrunJavaAgent, errNoMatchingContainer)
 	}
-	if err != nil {
-		log.Error(err, "failed to patch statefulset")
-		return r.errorStatus(ctx, lightrunJavaAgent, err)
-	}
-
-	if err = r.unpatchDeselected(ctx, originalStatefulSet, &originalStatefulSet.Spec.Template.Spec, lightrunJavaAgent.Spec.ContainerSelector); err != nil {
+	if err = r.unpatchContainers(ctx, originalStatefulSet, &originalStatefulSet.Spec.Template.Spec, lightrunJavaAgent.Spec.ContainerSelector, lightrunJavaAgent.Spec.InitContainer); err != nil {
 		return r.workloadPatchError(ctx, lightrunJavaAgent, err)
 	}
-
-	// Fail with a conflict if the cached object is outdated, so we do not re-add a container that was just renamed.
-	statefulSetApplyConfig.WithResourceVersion(originalStatefulSet.ResourceVersion)
+	r.patchStatefulSet(lightrunJavaAgent, secret, statefulSetApplyConfig, cmDataHash)
 	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(statefulSetApplyConfig)
 	if err != nil {
 		log.Error(err, "failed to convert StatefulSet to unstructured")
@@ -475,6 +458,7 @@ func (r *LightrunJavaAgentReconciler) reconcileStatefulSet(ctx context.Context, 
 					log.Error(err, "failed to patch "+lightrunJavaAgent.Spec.AgentEnvVarName)
 					return r.errorStatus(ctx, lightrunJavaAgent, err)
 				}
+				addVolumeMount(&originalStatefulSet.Spec.Template.Spec.Containers[i], lightrunJavaAgent.Spec.InitContainer.SharedVolumeName, lightrunJavaAgent.Spec.InitContainer.SharedVolumeMountPath)
 			}
 		}
 	}

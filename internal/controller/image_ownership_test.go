@@ -75,9 +75,12 @@ func imgApply(ctx context.Context, workload client.Object, manager string, spec 
 func imgLegacyApply(ctx context.Context, workload client.Object, image string) {
 	GinkgoHelper()
 	_, manager := imgKindAndManager(workload)
-	containers := []interface{}{map[string]interface{}{"name": "app", "image": image}}
+	mounts := []interface{}{map[string]interface{}{"name": "lightrun-agent-init", "mountPath": "/lightrun"}}
 	Expect(imgApply(ctx, workload, manager, map[string]interface{}{
-		"template": map[string]interface{}{"spec": map[string]interface{}{"containers": containers}},
+		"template": map[string]interface{}{"spec": map[string]interface{}{
+			"volumes":    []interface{}{map[string]interface{}{"name": "lightrun-agent-init", "emptyDir": map[string]interface{}{}}},
+			"containers": []interface{}{map[string]interface{}{"name": "app", "image": image, "volumeMounts": mounts}},
+		}},
 	})).To(Succeed())
 }
 
@@ -118,13 +121,13 @@ func imgContainers(ctx context.Context, workload client.Object) map[string]strin
 	return images
 }
 
-func imgOwners(workload client.Object, field string) []string {
+func imgOwners(workload client.Object, field ...string) []string {
 	GinkgoHelper()
 	owners := []string{}
 	for _, entry := range workload.GetManagedFields() {
 		var fields map[string]interface{}
 		Expect(json.Unmarshal(entry.FieldsV1.Raw, &fields)).To(Succeed())
-		_, found, err := unstructured.NestedFieldNoCopy(fields, "f:spec", "f:template", "f:spec", "f:containers", `k:{"name":"app"}`, field)
+		_, found, err := unstructured.NestedFieldNoCopy(fields, append([]string{"f:spec", "f:template", "f:spec", "f:containers", `k:{"name":"app"}`}, field...)...)
 		Expect(err).NotTo(HaveOccurred())
 		if found {
 			owners = append(owners, entry.Manager)
@@ -249,7 +252,7 @@ var _ = Describe("Application container image ownership", func() {
 		}))).To(Succeed())
 	})
 
-	DescribeTable("owns the volume mount but not the image",
+	DescribeTable("does not own the app container",
 		func(name string, wt agentsv1beta.WorkloadType) {
 			workload := imgWorkload(name, wt)
 			_, manager := imgKindAndManager(workload)
@@ -257,8 +260,8 @@ var _ = Describe("Application container image ownership", func() {
 			imgStartAgent(ctx, name, wt, "app")
 
 			Expect(imgContainers(ctx, workload)).To(Equal(map[string]string{"app": imgAppImage}))
-			Expect(imgOwners(workload, "f:volumeMounts")).To(ContainElement(manager))
-			Expect(imgOwners(workload, "f:image")).NotTo(ContainElement(manager))
+			imgExpectAgent(imgPodSpec(workload).Containers[0])
+			Expect(imgOwners(workload)).NotTo(ContainElement(manager))
 		},
 		imgBothWorkloads("own"),
 	)
@@ -294,7 +297,8 @@ var _ = Describe("Application container image ownership", func() {
 			imgStartAgent(ctx, name, wt, "app")
 			Expect(imgContainers(ctx, workload)).To(Equal(map[string]string{"app": imgStaleImage}))
 			Expect(imgOwners(workload, "f:image")).To(BeEmpty())
-			Expect(imgOwners(workload, "f:volumeMounts")).To(ContainElement(manager))
+			Expect(imgOwners(workload)).NotTo(ContainElement(manager))
+			imgExpectAgent(imgPodSpec(workload).Containers[0])
 		},
 		imgBothWorkloads("sole"),
 	)
@@ -313,48 +317,57 @@ var _ = Describe("Application container image ownership", func() {
 		imgBothWorkloads("sole-del"),
 	)
 
-	DescribeTable("removes the old StatefulSet container after a rename with server-side apply",
-		func(name string, selector ...string) {
-			wt := agentsv1beta.WorkloadTypeStatefulSet
+	DescribeTable("allows a container rename before the selector is changed",
+		func(name string, wt agentsv1beta.WorkloadType) {
 			workload := imgWorkload(name, wt)
 			Expect(imgUserApply(ctx, name, wt, "app")).To(Succeed())
 			imgDeleteAfterTest(workload)
-			agent := imgStartAgent(ctx, name, wt, selector...)
+			agent := imgStartAgent(ctx, name, wt, "app")
 
-			err := imgUserApply(ctx, name, wt, "renamed")
-			if apierrors.IsInvalid(err) {
-				Skip("this Kubernetes version rejects StatefulSet containers without an image")
-			}
-			Expect(err).NotTo(HaveOccurred())
-			Expect(imgContainers(ctx, workload)).To(Equal(map[string]string{"app": "", "renamed": imgAppImage}))
+			Expect(imgUserApply(ctx, name, wt, "renamed")).To(Succeed())
+			_, err := imgReconcile(ctx, k8sClient, agent)
+			Expect(err).To(MatchError(errNoMatchingContainer))
+			Expect(imgContainers(ctx, workload)).To(Equal(map[string]string{"renamed": imgAppImage}))
+			imgExpectNoAgent(imgPodSpec(workload).Containers[0])
 
+			imgSelect(ctx, agent, "renamed")
 			_, err = imgReconcile(ctx, k8sClient, agent)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(imgContainers(ctx, workload)).To(Equal(map[string]string{"renamed": imgAppImage}))
-			if containsString(selector, "renamed") {
-				imgExpectAgent(imgPodSpec(workload).Containers[0])
-			}
+			imgExpectAgent(imgPodSpec(workload).Containers[0])
 		},
-		Entry("when the selector has the new name", "img-rename-hit", "app", "renamed"),
-		Entry("when the selector does not have the new name", "img-rename-miss", "app"),
+		imgBothWorkloads("rename"),
 	)
 
-	It("allows a Deployment container rename after the agent is deleted", func() {
-		name, wt := "img-rename-depl", agentsv1beta.WorkloadTypeDeployment
-		workload := imgWorkload(name, wt)
-		Expect(imgUserApply(ctx, name, wt, "app")).To(Succeed())
-		imgDeleteAfterTest(workload)
-		agent := imgStartAgent(ctx, name, wt, "app")
-
-		Expect(apierrors.IsInvalid(imgUserApply(ctx, name, wt, "renamed"))).To(BeTrue())
-		Expect(imgContainers(ctx, workload)).To(Equal(map[string]string{"app": imgAppImage}))
-
-		imgDeleteAgent(ctx, agent)
-		Expect(imgUserApply(ctx, name, wt, "renamed")).To(Succeed())
-		imgStartAgent(ctx, name, wt, "renamed")
-		Expect(imgContainers(ctx, workload)).To(Equal(map[string]string{"renamed": imgAppImage}))
-		imgExpectAgent(imgPodSpec(workload).Containers[0])
-	})
+	DescribeTable("moves the agent when the volume name or mount path changes",
+		func(name string, wt agentsv1beta.WorkloadType) {
+			workload := imgWorkload(name, wt)
+			imgCreate(ctx, workload)
+			agent := imgStartAgent(ctx, name, wt, "app")
+			for _, want := range []corev1.VolumeMount{
+				{Name: "lightrun-agent-init", MountPath: "/moved"},
+				{Name: "other-volume", MountPath: "/moved"},
+				{Name: "third-volume", MountPath: "/lightrun"},
+			} {
+				imgRefresh(ctx, agent)
+				agent.Spec.InitContainer.SharedVolumeName = want.Name
+				agent.Spec.InitContainer.SharedVolumeMountPath = want.MountPath
+				Expect(k8sClient.Update(ctx, agent)).To(Succeed())
+				_, err := imgReconcile(ctx, k8sClient, agent)
+				Expect(err).NotTo(HaveOccurred())
+				imgRefresh(ctx, workload)
+				container := imgPodSpec(workload).Containers[0]
+				Expect(container.VolumeMounts).To(Equal([]corev1.VolumeMount{want}))
+				Expect(container.Env).To(HaveLen(1))
+				Expect(container.Env[0].Value).To(Equal("-agentpath:" + want.MountPath + "/agent/lightrun_agent.so"))
+			}
+			imgDeleteAgent(ctx, agent)
+			imgRefresh(ctx, workload)
+			imgExpectNoAgent(imgPodSpec(workload).Containers[0])
+			Expect(imgPodSpec(workload).Volumes).To(BeEmpty())
+		},
+		imgBothWorkloads("move"),
+	)
 
 	DescribeTable("allows a container rename after the selector is changed first",
 		func(name string, wt agentsv1beta.WorkloadType) {
@@ -367,12 +380,7 @@ var _ = Describe("Application container image ownership", func() {
 			_, err := imgReconcile(ctx, k8sClient, agent)
 			Expect(err).To(MatchError(errNoMatchingContainer))
 			Expect(imgContainers(ctx, workload)).To(Equal(map[string]string{"app": imgAppImage}))
-			imgExpectNoAgent(imgPodSpec(workload).Containers[0])
-			Expect(imgPodSpec(workload).InitContainers).To(BeEmpty())
-			Expect(imgPodSpec(workload).Volumes).To(BeEmpty())
-			for _, annotation := range []string{annotationAgentName, annotationPatchedEnvName, annotationPatchedEnvValue} {
-				Expect(workload.GetAnnotations()).NotTo(HaveKey(annotation))
-			}
+			imgExpectAgent(imgPodSpec(workload).Containers[0])
 
 			Expect(imgUserApply(ctx, name, wt, "renamed")).To(Succeed())
 			_, err = imgReconcile(ctx, k8sClient, agent)
@@ -400,7 +408,7 @@ var _ = Describe("Application container image ownership", func() {
 		imgBothWorkloads("never"),
 	)
 
-	DescribeTable("removes the agent env var before the mount from a container that is no longer selected",
+	DescribeTable("removes the agent env var and mount together from a container that is no longer selected",
 		func(name string, wt agentsv1beta.WorkloadType) {
 			workload := imgWorkload(name, wt)
 			spec := imgPodSpec(workload)
@@ -413,8 +421,7 @@ var _ = Describe("Application container image ownership", func() {
 			_, err := imgReconcile(ctx, &imgApplyHookClient{Client: k8sClient, before: func() {
 				applies++
 				imgRefresh(ctx, workload)
-				Expect(imgPodSpec(workload).Containers[0].Env).To(BeEmpty())
-				Expect(imgPodSpec(workload).Containers[0].VolumeMounts).To(HaveLen(1))
+				imgExpectNoAgent(imgPodSpec(workload).Containers[0])
 			}}, agent)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(applies).To(Equal(1))
@@ -425,7 +432,7 @@ var _ = Describe("Application container image ownership", func() {
 		imgBothWorkloads("deselect"),
 	)
 
-	DescribeTable("does not apply from a stale read after a container rename",
+	DescribeTable("does not re-add the old container from a stale read after a container rename",
 		func(name string, wt agentsv1beta.WorkloadType) {
 			workload := imgWorkload(name, wt)
 			imgCreate(ctx, workload)
@@ -434,10 +441,9 @@ var _ = Describe("Application container image ownership", func() {
 			imgPodSpec(workload).Containers[0].Name = "renamed"
 			Expect(k8sClient.Update(ctx, workload)).To(Succeed())
 
-			result, err := imgReconcile(ctx, &imgStaleReadClient{Client: k8sClient, stale: stale}, agent)
+			_, err := imgReconcile(ctx, &imgStaleReadClient{Client: k8sClient, stale: stale}, agent)
 			Expect(imgContainers(ctx, workload)).To(Equal(map[string]string{"renamed": imgAppImage}))
 			Expect(err).NotTo(HaveOccurred())
-			Expect(result.Requeue).To(BeTrue())
 		},
 		imgBothWorkloads("stale"),
 	)
@@ -509,18 +515,15 @@ var _ = Describe("Application container image ownership", func() {
 		func(name string, wt agentsv1beta.WorkloadType) {
 			workload := imgWorkload(name, wt)
 			imgCreate(ctx, workload)
-			first := imgStartAgent(ctx, name, wt, "app")
-			imgSelect(ctx, first, "missing")
-			_, err := imgReconcile(ctx, k8sClient, first)
-			Expect(err).To(MatchError(errNoMatchingContainer))
-			second := imgCreateAgent(ctx, name+"-second", name, wt, "app")
-			_, err = imgReconcile(ctx, k8sClient, second)
-			Expect(err).NotTo(HaveOccurred())
+			owner := imgStartAgent(ctx, name, wt, "app")
+			other := imgCreateAgent(ctx, name+"-other", name, wt, "app")
+			other.Finalizers = []string{finalizerName}
+			Expect(k8sClient.Update(ctx, other)).To(Succeed())
 			imgRefresh(ctx, workload)
-			Expect(workload.GetAnnotations()).To(HaveKeyWithValue(annotationAgentName, second.Name))
+			Expect(workload.GetAnnotations()).To(HaveKeyWithValue(annotationAgentName, owner.Name))
 			version := workload.GetResourceVersion()
 
-			imgDeleteAgent(ctx, first)
+			imgDeleteAgent(ctx, other)
 			imgRefresh(ctx, workload)
 			Expect(workload.GetResourceVersion()).To(Equal(version))
 		},

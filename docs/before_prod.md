@@ -8,7 +8,7 @@
   - If you will change `secret` values, `agentConfig` or `agentTags`, operator will update Config Map with that data and trigger recreation of the pods to apply new config of the agent
   - Always check `release notes` before upgrading the operator. If CRD fields was changed you'll need to act accordingly during the upgrade 
   - You can't have `duplicate ENV` variable in the container spec. 
-  - To `rename or remove a patched container`, first remove its old name from `containerSelector` (for a rename, put the new name there) and let the operator detach the agent. Then change the workload. With GitOps, use two separate commits. In the other order, server-side apply (Flux, or Argo CD with `ServerSideApply=true`) can fail with `image: Required value`
+  - If you `rename a patched container`, put the new name in `containerSelector` too. The order does not matter. Until both are changed the renamed container runs without the agent, and the `LightrunJavaAgent` status can show an error
   - If you are using `gitops` tools, you'll have to tell them to ignore ENV var of the patched container. Otherwise it will try to default it as per your deployment/statefulset yaml. Other things that are changed by operator are handled with help of `managedFields`. You can read about it [here](https://kubernetes.io/docs/reference/using-api/server-side-apply/)  
   Example for [Argo CD](https://argo-cd.readthedocs.io/en/stable/user-guide/diffing/)
   ```yaml
