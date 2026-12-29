@@ -150,8 +150,10 @@ func (r *LightrunJavaAgentReconciler) unpatchContainers(ctx context.Context, wor
 		hadAgent := r.unpatchJavaToolEnv(workload.GetAnnotations(), container)
 		if hadAgent || selected || len(selector) == 0 {
 			// The user can mount a volume with the same name at another path, so match our mount path too.
+			// The annotation has the path of the last patch. It is missing if an older version added the mount but failed to add the env var, so check the path in the CR as well.
 			container.VolumeMounts = slices.DeleteFunc(container.VolumeMounts, func(m corev1.VolumeMount) bool {
-				return m.Name == patchedVolumeName && strings.HasPrefix(patchedEnvValue, "-agentpath:"+m.MountPath+"/agent/")
+				return m.Name == patchedVolumeName &&
+					(m.MountPath == initContainer.SharedVolumeMountPath || strings.HasPrefix(patchedEnvValue, "-agentpath:"+m.MountPath+"/agent/"))
 			})
 		}
 	}

@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	agentsv1beta "github.com/lightrun-platform/lightrun-k8s-operator/api/v1beta"
@@ -315,6 +316,29 @@ var _ = Describe("Application container image ownership", func() {
 			Expect(imgOwners(workload, "f:image")).To(BeEmpty())
 		},
 		imgBothWorkloads("sole-del"),
+	)
+
+	DescribeTable("finishes CR deletion when an older operator version added the mount but not the env var",
+		func(name string, wt agentsv1beta.WorkloadType) {
+			workload := imgWorkload(name, wt)
+			userEnv := corev1.EnvVar{Name: "JAVA_TOOL_OPTIONS", Value: "-Dlong=" + strings.Repeat("a", 1010)}
+			imgPodSpec(workload).Containers[0].Env = []corev1.EnvVar{userEnv}
+			imgCreate(ctx, workload)
+			imgLegacyApply(ctx, workload, imgAppImage)
+			agent := imgCreateAgent(ctx, name, name, wt, "app")
+			_, err := imgReconcile(ctx, k8sClient, agent)
+			Expect(err).To(MatchError(ContainSubstring("has more that 1024 chars")))
+			imgRefresh(ctx, workload)
+			Expect(workload.GetAnnotations()).NotTo(HaveKey(annotationPatchedEnvValue))
+			Expect(imgPodSpec(workload).Containers[0].VolumeMounts).To(HaveLen(1))
+
+			imgDeleteAgent(ctx, agent)
+			imgRefresh(ctx, workload)
+			Expect(imgPodSpec(workload).Volumes).To(BeEmpty())
+			Expect(imgPodSpec(workload).Containers[0].VolumeMounts).To(BeEmpty())
+			Expect(imgPodSpec(workload).Containers[0].Env).To(ConsistOf(userEnv))
+		},
+		imgBothWorkloads("no-env"),
 	)
 
 	DescribeTable("allows a container rename before the selector is changed",
