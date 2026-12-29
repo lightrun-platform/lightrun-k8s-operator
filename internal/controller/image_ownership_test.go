@@ -530,6 +530,39 @@ var _ = Describe("Application container image ownership", func() {
 		imgBothWorkloads("owner"),
 	)
 
+	DescribeTable("keeps a user mount of a volume with the same name as ours",
+		func(name string, wt agentsv1beta.WorkloadType) {
+			workload := imgWorkload(name, wt)
+			spec := imgPodSpec(workload)
+			spec.Volumes = []corev1.Volume{{Name: "lightrun-agent-init", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
+			userMount := corev1.VolumeMount{Name: "lightrun-agent-init", MountPath: "/other"}
+			spec.Containers[0].VolumeMounts = []corev1.VolumeMount{userMount}
+			imgCreate(ctx, workload)
+
+			agent := imgStartAgent(ctx, name, wt, "app")
+			imgRefresh(ctx, workload)
+			Expect(imgPodSpec(workload).Containers[0].VolumeMounts).To(ConsistOf(userMount, corev1.VolumeMount{Name: "lightrun-agent-init", MountPath: "/lightrun"}))
+
+			imgDeleteAgent(ctx, agent)
+			imgRefresh(ctx, workload)
+			Expect(imgPodSpec(workload).Containers[0].VolumeMounts).To(ConsistOf(userMount))
+		},
+		imgBothWorkloads("usermount"),
+	)
+
+	DescribeTable("lets another agent use the workload after CR deletion when the user also owns our annotation",
+		func(name string, wt agentsv1beta.WorkloadType) {
+			workload := imgWorkload(name, wt)
+			workload.SetAnnotations(map[string]string{annotationAgentName: name})
+			imgCreate(ctx, workload)
+			imgDeleteAgent(ctx, imgStartAgent(ctx, name, wt, "app"))
+
+			_, err := imgReconcile(ctx, k8sClient, imgCreateAgent(ctx, name+"-next", name, wt, "app"))
+			Expect(err).NotTo(HaveOccurred())
+		},
+		imgBothWorkloads("annotation"),
+	)
+
 	It("sends only the changed container fields in a workload patch", func() {
 		workload := imgWorkload("img-patch-body", agentsv1beta.WorkloadTypeDeployment)
 		workload.SetResourceVersion("1")

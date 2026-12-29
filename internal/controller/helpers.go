@@ -7,6 +7,7 @@ import (
 	"hash/fnv"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	agentv1beta "github.com/lightrun-platform/lightrun-k8s-operator/api/v1beta"
@@ -98,6 +99,7 @@ func (r *LightrunJavaAgentReconciler) mapSecretToAgent(ctx context.Context, obj 
 }
 
 // releaseContainers gives up the app containers that older versions applied. The values stay, only our ownership is removed.
+// Can be deleted once upgrades from 0.4.13 and older are no longer supported.
 func (r *LightrunJavaAgentReconciler) releaseContainers(ctx context.Context, workload client.Object, fieldManager string) error {
 	containersPath := []string{"f:spec", "f:template", "f:spec", "f:containers"}
 	patch := optimisticMergeFrom(workload)
@@ -135,6 +137,7 @@ func optimisticMergeFrom(obj client.Object) client.Patch {
 func (r *LightrunJavaAgentReconciler) unpatchContainers(ctx context.Context, workload client.Object, podSpec *corev1.PodSpec, selector []string, initContainer agentv1beta.InitContainer) error {
 	patch := optimisticMergeFrom(workload)
 	before := podSpec.DeepCopy()
+	patchedEnvValue := workload.GetAnnotations()[annotationPatchedEnvValue]
 	patchedVolumeName := patchedSharedVolumeName(podSpec, initContainer.SharedVolumeName)
 	for i := range podSpec.Containers {
 		container := &podSpec.Containers[i]
@@ -146,7 +149,10 @@ func (r *LightrunJavaAgentReconciler) unpatchContainers(ctx context.Context, wor
 		}
 		hadAgent := r.unpatchJavaToolEnv(workload.GetAnnotations(), container)
 		if hadAgent || selected || len(selector) == 0 {
-			container.VolumeMounts = slices.DeleteFunc(container.VolumeMounts, func(m corev1.VolumeMount) bool { return m.Name == patchedVolumeName })
+			// The user can mount a volume with the same name at another path, so match our mount path too.
+			container.VolumeMounts = slices.DeleteFunc(container.VolumeMounts, func(m corev1.VolumeMount) bool {
+				return m.Name == patchedVolumeName && strings.HasPrefix(patchedEnvValue, "-agentpath:"+m.MountPath+"/agent/")
+			})
 		}
 	}
 	if equality.Semantic.DeepEqual(before, podSpec) {
@@ -178,6 +184,8 @@ func (r *LightrunJavaAgentReconciler) detachWorkload(ctx context.Context, worklo
 	patch := optimisticMergeFrom(workload)
 	delete(workload.GetAnnotations(), annotationPatchedEnvName)
 	delete(workload.GetAnnotations(), annotationPatchedEnvValue)
+	// The empty apply keeps this one if another manager owns it too, and then no other CR can use the workload.
+	delete(workload.GetAnnotations(), annotationAgentName)
 	if err := r.Patch(ctx, workload, patch); err != nil {
 		return err
 	}
