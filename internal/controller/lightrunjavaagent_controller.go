@@ -42,9 +42,6 @@ const (
 	finalizerName          = "agent.finalizers.lightrun.com"
 )
 
-var err error
-var secret *corev1.Secret
-
 // LightrunJavaAgentReconciler reconciles a LightrunJavaAgent object
 type LightrunJavaAgentReconciler struct {
 	client.Client
@@ -63,7 +60,7 @@ type LightrunJavaAgentReconciler struct {
 func (r *LightrunJavaAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := r.Log.WithValues("lightrunJavaAgent", req.NamespacedName)
 	lightrunJavaAgent := &agentv1beta.LightrunJavaAgent{}
-	if err = r.Get(ctx, req.NamespacedName, lightrunJavaAgent); err != nil {
+	if err := r.Get(ctx, req.NamespacedName, lightrunJavaAgent); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
@@ -106,7 +103,7 @@ func (r *LightrunJavaAgentReconciler) reconcileDeployment(ctx context.Context, l
 		Namespace: namespace,
 	}
 	originalDeployment := &appsv1.Deployment{}
-	err = r.Get(ctx, deplNamespacedObj, originalDeployment)
+	err := r.Get(ctx, deplNamespacedObj, originalDeployment)
 	if err != nil {
 		// Deployment not found
 		if client.IgnoreNotFound(err) == nil {
@@ -124,6 +121,10 @@ func (r *LightrunJavaAgentReconciler) reconcileDeployment(ctx context.Context, l
 	}
 
 	if oldLrjaName, ok := originalDeployment.Annotations[annotationAgentName]; ok && oldLrjaName != lightrunJavaAgent.Name {
+		// The agent in this workload belongs to another CR, so there is nothing of ours to clean up.
+		if !lightrunJavaAgent.ObjectMeta.DeletionTimestamp.IsZero() {
+			return ctrl.Result{}, r.removeFinalizer(ctx, lightrunJavaAgent, finalizerName)
+		}
 		log.Error(err, "Deployment already patched by LightrunJavaAgent", "Existing LightrunJavaAgent", oldLrjaName)
 		return r.errorStatus(ctx, lightrunJavaAgent, errors.New("deployment already patched: "+deploymentName))
 	}
@@ -138,6 +139,7 @@ func (r *LightrunJavaAgentReconciler) reconcileDeployment(ctx context.Context, l
 		return r.errorStatus(ctx, lightrunJavaAgent, err)
 	}
 
+	var secret *corev1.Secret
 	// Finalization
 	if lightrunJavaAgent.ObjectMeta.DeletionTimestamp.IsZero() {
 		// The object is not being deleted
@@ -178,6 +180,8 @@ func (r *LightrunJavaAgentReconciler) reconcileDeployment(ctx context.Context, l
 			delete(originalDeployment.Annotations, annotationPatchedContainers)
 			delete(originalDeployment.Annotations, annotationPatchedEnvName)
 			delete(originalDeployment.Annotations, annotationPatchedEnvValue)
+			// The empty apply keeps this one if another manager owns it too, and then no other CR can use the workload.
+			delete(originalDeployment.Annotations, annotationAgentName)
 			err = r.Patch(ctx, originalDeployment, clientSidePatch)
 			if err != nil {
 				return r.workloadPatchError(ctx, lightrunJavaAgent, err)
@@ -336,7 +340,7 @@ func (r *LightrunJavaAgentReconciler) reconcileStatefulSet(ctx context.Context, 
 		Namespace: namespace,
 	}
 	originalStatefulSet := &appsv1.StatefulSet{}
-	err = r.Get(ctx, stsNamespacedObj, originalStatefulSet)
+	err := r.Get(ctx, stsNamespacedObj, originalStatefulSet)
 	if err != nil {
 		// StatefulSet not found
 		if client.IgnoreNotFound(err) == nil {
@@ -351,6 +355,16 @@ func (r *LightrunJavaAgentReconciler) reconcileStatefulSet(ctx context.Context, 
 			log.Error(err, "unable to fetch statefulset")
 			return r.errorStatus(ctx, lightrunJavaAgent, err)
 		}
+	}
+
+	// Check if already patched by another LightrunJavaAgent
+	if oldLrjaName, ok := originalStatefulSet.Annotations[annotationAgentName]; ok && oldLrjaName != lightrunJavaAgent.Name {
+		// The agent in this workload belongs to another CR, so there is nothing of ours to clean up.
+		if !lightrunJavaAgent.ObjectMeta.DeletionTimestamp.IsZero() {
+			return ctrl.Result{}, r.removeFinalizer(ctx, lightrunJavaAgent, finalizerName)
+		}
+		log.Error(err, "StatefulSet already patched by LightrunJavaAgent", "Existing LightrunJavaAgent", oldLrjaName)
+		return r.errorStatus(ctx, lightrunJavaAgent, errors.New("statefulset :"+statefulSetName+" already patched"))
 	}
 
 	if err = r.releaseContainers(ctx, originalStatefulSet, fieldManager); err != nil {
@@ -430,12 +444,6 @@ func (r *LightrunJavaAgentReconciler) reconcileStatefulSet(ctx context.Context, 
 		return r.successStatus(ctx, lightrunJavaAgent, reconcileTypeProgressing)
 	}
 
-	// Check if already patched by another LightrunJavaAgent
-	if oldLrjaName, ok := originalStatefulSet.Annotations[annotationAgentName]; ok && oldLrjaName != lightrunJavaAgent.Name {
-		log.Error(err, "StatefulSet already patched by LightrunJavaAgent", "Existing LightrunJavaAgent", oldLrjaName)
-		return r.errorStatus(ctx, lightrunJavaAgent, errors.New("statefulset :"+statefulSetName+" already patched"))
-	}
-
 	// Add finalizer if not already present
 	if !containsString(lightrunJavaAgent.ObjectMeta.Finalizers, finalizerName) {
 		log.V(2).Info("Adding finalizer")
@@ -451,7 +459,7 @@ func (r *LightrunJavaAgentReconciler) reconcileStatefulSet(ctx context.Context, 
 		Name:      lightrunJavaAgent.Spec.SecretName,
 		Namespace: namespace,
 	}
-	secret = &corev1.Secret{}
+	secret := &corev1.Secret{}
 	err = r.Get(ctx, secretObj, secret)
 	if err != nil {
 		log.Error(err, "unable to fetch Secret", "Secret", lightrunJavaAgent.Spec.SecretName)
@@ -566,7 +574,7 @@ func (r *LightrunJavaAgentReconciler) reconcileStatefulSet(ctx context.Context, 
 // react to changes in these resources that are referenced by LightrunJavaAgent CRs.
 func (r *LightrunJavaAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// Index field for workloads by name - allows looking up LightrunJavaAgents by WorkloadName
-	err = mgr.GetFieldIndexer().IndexField(
+	err := mgr.GetFieldIndexer().IndexField(
 		context.Background(),
 		&agentv1beta.LightrunJavaAgent{},
 		workloadNameIndexField,

@@ -350,7 +350,7 @@ var _ = Describe("Application container image ownership", func() {
 
 			Expect(imgUserApply(ctx, name, wt, "renamed")).To(Succeed())
 			_, err := imgReconcile(ctx, k8sClient, agent)
-			Expect(err).To(MatchError(ContainSubstring("unable to find matching container")))
+			Expect(err).To(MatchError(errNoMatchingContainer))
 			Expect(imgContainers(ctx, workload)).To(Equal(map[string]string{"renamed": imgAppImage}))
 			imgExpectNoAgent(imgPodSpec(workload).Containers[0])
 
@@ -402,7 +402,7 @@ var _ = Describe("Application container image ownership", func() {
 
 			imgSelect(ctx, agent, "renamed")
 			_, err := imgReconcile(ctx, k8sClient, agent)
-			Expect(err).To(MatchError(ContainSubstring("unable to find matching container")))
+			Expect(err).To(MatchError(errNoMatchingContainer))
 			Expect(imgContainers(ctx, workload)).To(Equal(map[string]string{"app": imgAppImage}))
 			imgExpectAgent(imgPodSpec(workload).Containers[0])
 
@@ -424,7 +424,7 @@ var _ = Describe("Application container image ownership", func() {
 
 			applies := 0
 			_, err := imgReconcile(ctx, &imgApplyHookClient{Client: k8sClient, before: func() { applies++ }}, agent)
-			Expect(err).To(MatchError(ContainSubstring("unable to find matching container")))
+			Expect(err).To(MatchError(errNoMatchingContainer))
 			Expect(applies).To(BeZero())
 			imgRefresh(ctx, workload)
 			Expect(workload.GetResourceVersion()).To(Equal(version))
@@ -616,6 +616,38 @@ var _ = Describe("Application container image ownership", func() {
 			Expect(imgPodSpec(workload).Containers[0].VolumeMounts).To(ConsistOf(userMount))
 		},
 		imgBothWorkloads("usermount"),
+	)
+
+	DescribeTable("leaves the workload alone when the deleted agent no longer owns it",
+		func(name string, wt agentsv1beta.WorkloadType) {
+			workload := imgWorkload(name, wt)
+			imgCreate(ctx, workload)
+			owner := imgStartAgent(ctx, name, wt, "app")
+			other := imgCreateAgent(ctx, name+"-other", name, wt, "app")
+			other.Finalizers = []string{finalizerName}
+			Expect(k8sClient.Update(ctx, other)).To(Succeed())
+			imgRefresh(ctx, workload)
+			Expect(workload.GetAnnotations()).To(HaveKeyWithValue(annotationAgentName, owner.Name))
+			version := workload.GetResourceVersion()
+
+			imgDeleteAgent(ctx, other)
+			imgRefresh(ctx, workload)
+			Expect(workload.GetResourceVersion()).To(Equal(version))
+		},
+		imgBothWorkloads("owner"),
+	)
+
+	DescribeTable("lets another agent use the workload after CR deletion when the user also owns our annotation",
+		func(name string, wt agentsv1beta.WorkloadType) {
+			workload := imgWorkload(name, wt)
+			workload.SetAnnotations(map[string]string{annotationAgentName: name})
+			imgCreate(ctx, workload)
+			imgDeleteAgent(ctx, imgStartAgent(ctx, name, wt, "app"))
+
+			_, err := imgReconcile(ctx, k8sClient, imgCreateAgent(ctx, name+"-next", name, wt, "app"))
+			Expect(err).NotTo(HaveOccurred())
+		},
+		imgBothWorkloads("annotation"),
 	)
 
 	It("sends only the changed container fields in a workload patch", func() {

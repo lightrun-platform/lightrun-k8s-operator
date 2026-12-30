@@ -30,9 +30,12 @@ const (
 	annotationAgentName         = "lightrun.com/lightrunjavaagent"
 )
 
+var errNoMatchingContainer = errors.New("none of the containers in containerSelector exist in the workload, update containerSelector if a container was renamed")
+
 func (r *LightrunJavaAgentReconciler) createAgentConfig(lightrunJavaAgent *agentv1beta.LightrunJavaAgent) (corev1.ConfigMap, error) {
-	populateTags(lightrunJavaAgent.Spec.AgentTags, lightrunJavaAgent.Spec.AgentName, &metadata)
-	jsonString, err := json.Marshal(metadata)
+	agentMetadata := AgentMetadata{}
+	populateTags(lightrunJavaAgent.Spec.AgentTags, lightrunJavaAgent.Spec.AgentName, &agentMetadata)
+	jsonString, err := json.Marshal(agentMetadata)
 	if err != nil {
 		return corev1.ConfigMap{}, err
 	}
@@ -70,7 +73,7 @@ func (r *LightrunJavaAgentReconciler) patchDeployment(lightrunJavaAgent *agentv1
 	r.addVolume(deploymentApplyConfig, lightrunJavaAgent)
 	r.addInitContainer(deploymentApplyConfig, lightrunJavaAgent, secret)
 	if !hasSelectedContainer(&origDeployment.Spec.Template.Spec, lightrunJavaAgent.Spec.ContainerSelector) {
-		return errors.New("unable to find matching container to patch")
+		return errNoMatchingContainer
 	}
 	return nil
 }
@@ -100,7 +103,7 @@ func (r *LightrunJavaAgentReconciler) addVolume(deploymentApplyConfig *appsv1ac.
 		volumes = append(volumes,
 			corev1ac.Volume().WithName("lightrun-secret").
 				WithSecret(corev1ac.SecretVolumeSource().
-					WithSecretName(secret.Name).
+					WithSecretName(lightrunJavaAgent.Spec.SecretName).
 					WithItems(
 						corev1ac.KeyToPath().WithKey("lightrun_key").WithPath("lightrun_key"),
 						corev1ac.KeyToPath().WithKey("pinned_cert_hash").WithPath("pinned_cert_hash"),
@@ -310,7 +313,7 @@ func (r *LightrunJavaAgentReconciler) patchStatefulSet(lightrunJavaAgent *agentv
 	// Add init container to the StatefulSet
 	r.addInitContainerToStatefulSet(statefulSetApplyConfig, lightrunJavaAgent, secret)
 	if !hasSelectedContainer(&origStatefulSet.Spec.Template.Spec, lightrunJavaAgent.Spec.ContainerSelector) {
-		return errors.New("unable to find matching container to patch")
+		return errNoMatchingContainer
 	}
 	return nil
 }
@@ -340,7 +343,7 @@ func (r *LightrunJavaAgentReconciler) addVolumeToStatefulSet(statefulSetApplyCon
 		volumes = append(volumes,
 			corev1ac.Volume().WithName("lightrun-secret").
 				WithSecret(corev1ac.SecretVolumeSource().
-					WithSecretName(secret.Name).
+					WithSecretName(lightrunJavaAgent.Spec.SecretName).
 					WithItems(
 						corev1ac.KeyToPath().WithKey("lightrun_key").WithPath("lightrun_key"),
 						corev1ac.KeyToPath().WithKey("pinned_cert_hash").WithPath("pinned_cert_hash"),

@@ -1000,7 +1000,7 @@ var _ = Describe("LightrunJavaAgent controller", func() {
 						Expect(err).ShouldNot(HaveOccurred())
 					}
 					lrAgent5.Spec.AgentCliFlags = "--new-flags"
-					err = k8sClient.Update(ctx, &lrAgent5)
+					err := k8sClient.Update(ctx, &lrAgent5)
 					return err == nil
 				}).Should(BeTrue())
 
