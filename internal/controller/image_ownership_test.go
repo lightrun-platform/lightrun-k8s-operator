@@ -187,6 +187,15 @@ func imgSelect(ctx context.Context, agent *agentsv1beta.LightrunJavaAgent, selec
 	Expect(k8sClient.Update(ctx, agent)).To(Succeed())
 }
 
+func imgSetOwner(ctx context.Context, workload client.Object, owner string) {
+	GinkgoHelper()
+	imgRefresh(ctx, workload)
+	annotations := workload.GetAnnotations()
+	annotations[annotationAgentName] = owner
+	workload.SetAnnotations(annotations)
+	Expect(k8sClient.Update(ctx, workload)).To(Succeed())
+}
+
 func imgReconcile(ctx context.Context, c client.Client, agent client.Object) (ctrl.Result, error) {
 	reconciler := &LightrunJavaAgentReconciler{Client: c, Scheme: k8sClient.Scheme(), Log: logger}
 	return reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(agent)})
@@ -686,6 +695,140 @@ var _ = Describe("Application container image ownership", func() {
 			Expect(workload.GetResourceVersion()).To(Equal(version))
 		},
 		imgBothWorkloads("owner"),
+	)
+
+	DescribeTable("restores a wrong owner annotation",
+		func(name string, wt agentsv1beta.WorkloadType) {
+			otherType := agentsv1beta.WorkloadTypeStatefulSet
+			if wt == otherType {
+				otherType = agentsv1beta.WorkloadTypeDeployment
+			}
+			workload := imgWorkload(name, wt)
+			imgCreate(ctx, workload)
+			owner := imgStartAgent(ctx, name, wt, "app")
+			waiting := imgCreateAgent(ctx, name+"-waiting", name, wt, "app")
+			imgCreateAgent(ctx, name+"-other-name", name+"-other", wt, "app")
+			imgCreateAgent(ctx, name+"-other-type", name, otherType, "app")
+			otherNamespace := &agentsv1beta.LightrunJavaAgent{
+				ObjectMeta: metav1.ObjectMeta{Name: name + "-other-namespace", Namespace: metav1.NamespacePublic},
+				Spec:       *owner.Spec.DeepCopy(),
+			}
+			Expect(k8sClient.Create(ctx, otherNamespace)).To(Succeed())
+			imgDeleteAfterTest(otherNamespace)
+			imgRefresh(ctx, workload)
+			spec := imgPodSpec(workload).DeepCopy()
+
+			for _, wrong := range []string{"missing", name + "-other-name", name + "-other-type", otherNamespace.Name} {
+				By(wrong)
+				imgSetOwner(ctx, workload, wrong)
+				_, err := imgReconcile(ctx, k8sClient, waiting)
+				Expect(err).To(MatchError(ContainSubstring("already patched")))
+				_, err = imgReconcile(ctx, k8sClient, owner)
+				Expect(err).NotTo(HaveOccurred())
+				imgRefresh(ctx, workload)
+				Expect(workload.GetAnnotations()).To(HaveKeyWithValue(annotationAgentName, owner.Name))
+				Expect(imgPodSpec(workload)).To(Equal(spec))
+			}
+		},
+		imgBothWorkloads("restore"),
+	)
+
+	DescribeTable("removes the agent on CR deletion when the owner annotation is wrong",
+		func(name string, wt agentsv1beta.WorkloadType) {
+			workload := imgWorkload(name, wt)
+			imgCreate(ctx, workload)
+			agent := imgStartAgent(ctx, name, wt, "app")
+			imgSetOwner(ctx, workload, "missing")
+
+			imgDeleteAgent(ctx, agent)
+			imgRefresh(ctx, workload)
+			imgExpectNoAgent(imgPodSpec(workload).Containers[0])
+			Expect(imgPodSpec(workload).InitContainers).To(BeEmpty())
+			Expect(imgPodSpec(workload).Volumes).To(BeEmpty())
+			Expect(workload.GetAnnotations()).NotTo(HaveKey(annotationAgentName))
+		},
+		imgBothWorkloads("wrong-delete"),
+	)
+
+	DescribeTable("keeps one owner when the annotation names another agent of the same workload",
+		func(name string, wt agentsv1beta.WorkloadType) {
+			workload := imgWorkload(name, wt)
+			spec := imgPodSpec(workload)
+			spec.Containers = append(spec.Containers, corev1.Container{Name: "side", Image: imgAppImage})
+			imgCreate(ctx, workload)
+			first := imgStartAgent(ctx, name, wt, "app")
+			second := imgCreateAgent(ctx, name+"-second", name, wt, "side")
+			imgSetOwner(ctx, workload, second.Name)
+
+			_, err := imgReconcile(ctx, k8sClient, first)
+			Expect(err).To(MatchError(ContainSubstring("already patched")))
+			_, err = imgReconcile(ctx, k8sClient, second)
+			Expect(err).NotTo(HaveOccurred())
+			imgRefresh(ctx, workload)
+			Expect(mountedAgentName(imgPodSpec(workload))).To(Equal(second.Name))
+			imgExpectNoAgent(imgPodSpec(workload).Containers[0])
+			imgExpectAgent(imgPodSpec(workload).Containers[1])
+			version := workload.GetResourceVersion()
+
+			imgDeleteAgent(ctx, first)
+			imgRefresh(ctx, workload)
+			Expect(workload.GetResourceVersion()).To(Equal(version))
+		},
+		imgBothWorkloads("second"),
+	)
+
+	DescribeTable("removes the agent on CR deletion before another agent takes the workload",
+		func(name string, wt agentsv1beta.WorkloadType) {
+			workload := imgWorkload(name, wt)
+			imgCreate(ctx, workload)
+			first := imgStartAgent(ctx, name, wt, "app")
+			second := imgCreateAgent(ctx, name+"-second", name, wt, "app")
+			imgSetOwner(ctx, workload, second.Name)
+
+			imgDeleteAgent(ctx, first)
+			imgRefresh(ctx, workload)
+			imgExpectNoAgent(imgPodSpec(workload).Containers[0])
+			Expect(imgPodSpec(workload).Volumes).To(BeEmpty())
+
+			_, err := imgReconcile(ctx, k8sClient, second)
+			Expect(err).NotTo(HaveOccurred())
+			imgRefresh(ctx, workload)
+			Expect(mountedAgentName(imgPodSpec(workload))).To(Equal(second.Name))
+			imgExpectAgent(imgPodSpec(workload).Containers[0])
+		},
+		imgBothWorkloads("second-late"),
+	)
+
+	DescribeTable("lets another agent use a workload whose agent does not select it anymore",
+		func(name string, wt agentsv1beta.WorkloadType) {
+			workload := imgWorkload(name, wt)
+			imgCreate(ctx, workload)
+			takeOver := func(agent *agentsv1beta.LightrunJavaAgent) {
+				GinkgoHelper()
+				_, err := imgReconcile(ctx, k8sClient, agent)
+				Expect(err).NotTo(HaveOccurred())
+				imgRefresh(ctx, workload)
+				Expect(workload.GetAnnotations()).To(HaveKeyWithValue(annotationAgentName, agent.Name))
+				Expect(mountedAgentName(imgPodSpec(workload))).To(Equal(agent.Name))
+				imgExpectAgent(imgPodSpec(workload).Containers[0])
+			}
+
+			By("the agent moved to another workload")
+			moved := imgStartAgent(ctx, name, wt, "app")
+			imgRefresh(ctx, moved)
+			moved.Spec.WorkloadName = name + "-other"
+			Expect(k8sClient.Update(ctx, moved)).To(Succeed())
+			removed := imgCreateAgent(ctx, name+"-second", name, wt, "app")
+			takeOver(removed)
+
+			By("the agent was removed without cleanup")
+			imgRefresh(ctx, removed)
+			removed.Finalizers = nil
+			Expect(k8sClient.Update(ctx, removed)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, removed)).To(Succeed())
+			takeOver(imgCreateAgent(ctx, name+"-third", name, wt, "app"))
+		},
+		imgBothWorkloads("moved"),
 	)
 
 	DescribeTable("lets another agent use the workload after CR deletion when the user also owns our annotation",

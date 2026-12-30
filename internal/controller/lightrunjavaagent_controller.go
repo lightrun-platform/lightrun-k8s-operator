@@ -120,7 +120,11 @@ func (r *LightrunJavaAgentReconciler) reconcileDeployment(ctx context.Context, l
 		}
 	}
 
-	if oldLrjaName, ok := originalDeployment.Annotations[annotationAgentName]; ok && oldLrjaName != lightrunJavaAgent.Name {
+	oldLrjaName, err := r.otherOwner(ctx, originalDeployment.Annotations, &originalDeployment.Spec.Template.Spec, lightrunJavaAgent)
+	if err != nil {
+		return r.errorStatus(ctx, lightrunJavaAgent, err)
+	}
+	if oldLrjaName != "" {
 		// The agent in this workload belongs to another CR, so there is nothing of ours to clean up.
 		if !lightrunJavaAgent.ObjectMeta.DeletionTimestamp.IsZero() {
 			return ctrl.Result{}, r.removeFinalizer(ctx, lightrunJavaAgent, finalizerName)
@@ -361,7 +365,11 @@ func (r *LightrunJavaAgentReconciler) reconcileStatefulSet(ctx context.Context, 
 	}
 
 	// Check if already patched by another LightrunJavaAgent
-	if oldLrjaName, ok := originalStatefulSet.Annotations[annotationAgentName]; ok && oldLrjaName != lightrunJavaAgent.Name {
+	oldLrjaName, err := r.otherOwner(ctx, originalStatefulSet.Annotations, &originalStatefulSet.Spec.Template.Spec, lightrunJavaAgent)
+	if err != nil {
+		return r.errorStatus(ctx, lightrunJavaAgent, err)
+	}
+	if oldLrjaName != "" {
 		// The agent in this workload belongs to another CR, so there is nothing of ours to clean up.
 		if !lightrunJavaAgent.ObjectMeta.DeletionTimestamp.IsZero() {
 			return ctrl.Result{}, r.removeFinalizer(ctx, lightrunJavaAgent, finalizerName)
