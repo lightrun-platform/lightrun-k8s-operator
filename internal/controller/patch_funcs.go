@@ -240,6 +240,21 @@ func hasSelectedContainer(podSpec *corev1.PodSpec, selector []string) bool {
 	return slices.ContainsFunc(podSpec.Containers, func(c corev1.Container) bool { return containsString(selector, c.Name) })
 }
 
+// checkMountPath fails if a selected container already mounts another volume at our path. Call it after unpatchContainers, so that a mount left at our path is the user's.
+func checkMountPath(podSpec *corev1.PodSpec, selector []string, initContainer agentv1beta.InitContainer) error {
+	for _, container := range podSpec.Containers {
+		if !containsString(selector, container.Name) {
+			continue
+		}
+		for _, mount := range container.VolumeMounts {
+			if mount.MountPath == initContainer.SharedVolumeMountPath && mount.Name != initContainer.SharedVolumeName {
+				return fmt.Errorf("container %q already mounts volume %q at %s, set a different sharedVolumeMountPath", container.Name, mount.Name, mount.MountPath)
+			}
+		}
+	}
+	return nil
+}
+
 // Client side patch. If we apply any field of an app container, the API server keeps that container after its owner renames it, but without an image.
 func addVolumeMount(container *corev1.Container, name string, mountPath string) {
 	for i := range container.VolumeMounts {

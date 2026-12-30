@@ -272,6 +272,9 @@ func (r *LightrunJavaAgentReconciler) reconcileDeployment(ctx context.Context, l
 			return r.workloadPatchError(ctx, lightrunJavaAgent, err)
 		}
 	}
+	if err = checkMountPath(&originalDeployment.Spec.Template.Spec, lightrunJavaAgent.Spec.ContainerSelector, lightrunJavaAgent.Spec.InitContainer); err != nil {
+		return r.errorStatus(ctx, lightrunJavaAgent, err)
+	}
 
 	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(deploymentApplyConfig)
 	if err != nil {
@@ -511,6 +514,9 @@ func (r *LightrunJavaAgentReconciler) reconcileStatefulSet(ctx context.Context, 
 		if err = r.Patch(ctx, originalStatefulSet, unpatch); err != nil {
 			return r.workloadPatchError(ctx, lightrunJavaAgent, err)
 		}
+	}
+	if err = checkMountPath(&originalStatefulSet.Spec.Template.Spec, lightrunJavaAgent.Spec.ContainerSelector, lightrunJavaAgent.Spec.InitContainer); err != nil {
+		return r.errorStatus(ctx, lightrunJavaAgent, err)
 	}
 
 	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(statefulSetApplyConfig)

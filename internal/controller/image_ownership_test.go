@@ -618,6 +618,57 @@ var _ = Describe("Application container image ownership", func() {
 		imgBothWorkloads("usermount"),
 	)
 
+	DescribeTable("does not replace a user mount at our mount path",
+		func(name string, wt agentsv1beta.WorkloadType) {
+			workload := imgWorkload(name, wt)
+			spec := imgPodSpec(workload)
+			spec.Volumes = []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
+			userMount := corev1.VolumeMount{Name: "data", MountPath: "/lightrun"}
+			spec.Containers[0].VolumeMounts = []corev1.VolumeMount{userMount}
+			imgCreate(ctx, workload)
+			version := workload.GetResourceVersion()
+
+			agent := imgCreateAgent(ctx, name, name, wt, "app")
+			_, err := imgReconcile(ctx, k8sClient, agent)
+			Expect(err).To(MatchError(ContainSubstring(`container "app" already mounts volume "data" at /lightrun`)))
+			imgRefresh(ctx, workload)
+			Expect(workload.GetResourceVersion()).To(Equal(version))
+
+			imgRefresh(ctx, agent)
+			agent.Spec.InitContainer.SharedVolumeMountPath = "/lightrun-agent"
+			Expect(k8sClient.Update(ctx, agent)).To(Succeed())
+			_, err = imgReconcile(ctx, k8sClient, agent)
+			Expect(err).NotTo(HaveOccurred())
+			imgRefresh(ctx, workload)
+			Expect(imgPodSpec(workload).Containers[0].VolumeMounts).To(ConsistOf(userMount, corev1.VolumeMount{Name: "lightrun-agent-init", MountPath: "/lightrun-agent"}))
+
+			imgDeleteAgent(ctx, agent)
+			imgRefresh(ctx, workload)
+			Expect(imgPodSpec(workload).Containers[0].VolumeMounts).To(ConsistOf(userMount))
+		},
+		imgBothWorkloads("path"),
+	)
+
+	DescribeTable("removes the agent env var when the user mounts another volume at our mount path",
+		func(name string, wt agentsv1beta.WorkloadType) {
+			workload := imgWorkload(name, wt)
+			imgPodSpec(workload).Volumes = []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
+			imgCreate(ctx, workload)
+			agent := imgStartAgent(ctx, name, wt, "app")
+
+			imgRefresh(ctx, workload)
+			imgPodSpec(workload).Containers[0].VolumeMounts[0].Name = "data"
+			Expect(k8sClient.Update(ctx, workload)).To(Succeed())
+			_, err := imgReconcile(ctx, k8sClient, agent)
+			Expect(err).To(MatchError(ContainSubstring("already mounts volume")))
+			imgRefresh(ctx, workload)
+			container := imgPodSpec(workload).Containers[0]
+			Expect(container.Env).To(BeEmpty())
+			Expect(container.VolumeMounts).To(ConsistOf(corev1.VolumeMount{Name: "data", MountPath: "/lightrun"}))
+		},
+		imgBothWorkloads("path-back"),
+	)
+
 	DescribeTable("leaves the workload alone when the deleted agent no longer owns it",
 		func(name string, wt agentsv1beta.WorkloadType) {
 			workload := imgWorkload(name, wt)
