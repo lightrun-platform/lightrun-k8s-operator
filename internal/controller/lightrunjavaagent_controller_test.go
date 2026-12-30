@@ -948,11 +948,14 @@ var _ = Describe("LightrunJavaAgent controller", func() {
 		})
 		It("Should change env var name in the CR", func() {
 			By("Changing env var name")
-			if err := k8sClient.Get(ctx, lrAgentRequest5, &lrAgent5); err != nil {
-				Expect(err).ShouldNot(HaveOccurred())
-			}
-			lrAgent5.Spec.AgentEnvVarName = "NEW_ENV_NAME"
-			Expect(k8sClient.Update(ctx, &lrAgent5)).Should(Succeed())
+			// The operator can update the CR status between our read and write, so retry on conflict
+			Eventually(func() error {
+				if err := k8sClient.Get(ctx, lrAgentRequest5, &lrAgent5); err != nil {
+					return err
+				}
+				lrAgent5.Spec.AgentEnvVarName = "NEW_ENV_NAME"
+				return k8sClient.Update(ctx, &lrAgent5)
+			}).Should(Succeed())
 		})
 		It("Should patch new Env Var of containers with agent path", func() {
 			Eventually(func() bool {
