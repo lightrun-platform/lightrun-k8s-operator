@@ -12,10 +12,3 @@ type Registration struct {
 type AgentMetadata struct {
 	Registration Registration `json:"registration"`
 }
-
-var metadata = AgentMetadata{
-	Registration: Registration{
-		DisplayName: "",
-		Tags:        []Tag{},
-	},
-}

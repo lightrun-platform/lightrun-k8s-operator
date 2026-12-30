@@ -339,3 +339,40 @@ func findEnvVarIndex(envVarName string, envVarList []corev1.EnvVar) int {
 	}
 	return -1
 }
+
+// otherOwner returns the name of another CR that manages the workload, or an empty string if this CR can manage it.
+// The annotation can be wrong, for example when a user copies it from another workload, so it counts only if that CR exists and selects this workload. Otherwise the mounted ConfigMap shows which CR patched it.
+func (r *LightrunJavaAgentReconciler) otherOwner(ctx context.Context, annotations map[string]string, podSpec *corev1.PodSpec, agent *agentv1beta.LightrunJavaAgent) (string, error) {
+	mounted := mountedAgentName(podSpec)
+	if !agent.DeletionTimestamp.IsZero() && mounted == agent.Name {
+		// Our ConfigMap is deleted together with the CR, and new pods can't start without it.
+		return "", nil
+	}
+	for _, name := range []string{annotations[annotationAgentName], mounted} {
+		if name == agent.Name {
+			return "", nil
+		}
+		if name == "" {
+			continue
+		}
+		other := &agentv1beta.LightrunJavaAgent{}
+		err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: name}, other)
+		if client.IgnoreNotFound(err) != nil {
+			return "", err
+		}
+		if err == nil && other.Spec.WorkloadName == agent.Spec.WorkloadName && other.Spec.WorkloadType == agent.Spec.WorkloadType {
+			return name, nil
+		}
+	}
+	return "", nil
+}
+
+// mountedAgentName returns the name of the CR whose ConfigMap the workload mounts
+func mountedAgentName(podSpec *corev1.PodSpec) string {
+	for _, volume := range podSpec.Volumes {
+		if volume.Name == cmVolumeName && volume.ConfigMap != nil {
+			return strings.TrimPrefix(volume.ConfigMap.Name, cmNamePrefix)
+		}
+	}
+	return ""
+}
