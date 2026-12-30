@@ -22,7 +22,7 @@ spec:
   secretName: {{ .name }}-secret
   {{- end }}
   serverHostname: {{ .serverHostname }}
-  useSecretsAsMountedFiles: {{ .useSecretsAsMountedFiles | default true }}
+  useSecretsAsMountedFiles: {{ kindIs "invalid" .useSecretsAsMountedFiles | ternary true .useSecretsAsMountedFiles }}
   agentEnvVarName: {{ .agentEnvVarName | default "JAVA_TOOL_OPTIONS" }}
   {{- if .agentConfig }}
   agentConfig: {{ toYaml .agentConfig | nindent 4 }}
