@@ -2,9 +2,11 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"hash/fnv"
 	"sort"
+	"strings"
 	"time"
 
 	agentv1beta "github.com/lightrun-platform/lightrun-k8s-operator/api/v1beta"
@@ -13,6 +15,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
@@ -91,6 +94,74 @@ func (r *LightrunJavaAgentReconciler) mapSecretToAgent(ctx context.Context, obj 
 		}
 	}
 	return requests
+}
+
+// releaseContainers gives up the app containers that older versions applied, and saves their names in an annotation. The values stay, only our ownership is removed.
+// Can be deleted once upgrades from 0.4.13 and older are no longer supported.
+func (r *LightrunJavaAgentReconciler) releaseContainers(ctx context.Context, workload client.Object, fieldManager string) error {
+	containersPath := []string{"f:spec", "f:template", "f:spec", "f:containers"}
+	patch := optimisticMergeFrom(workload)
+	managedFields := workload.GetManagedFields()
+	for i, entry := range managedFields {
+		if entry.Manager != fieldManager || entry.Operation != metav1.ManagedFieldsOperationApply || entry.FieldsV1 == nil {
+			continue
+		}
+		fields := map[string]interface{}{}
+		if err := json.Unmarshal(entry.FieldsV1.Raw, &fields); err != nil {
+			return err
+		}
+		containers, owned, _ := unstructured.NestedMap(fields, containersPath...)
+		if !owned {
+			return nil
+		}
+		names := []string{}
+		for key := range containers {
+			// Keys look like k:{"name":"app"}
+			key, isContainer := strings.CutPrefix(key, "k:")
+			if !isContainer {
+				continue
+			}
+			container := corev1.Container{}
+			if err := json.Unmarshal([]byte(key), &container); err != nil {
+				return err
+			}
+			names = append(names, container.Name)
+		}
+		unstructured.RemoveNestedField(fields, containersPath...)
+		raw, err := json.Marshal(fields)
+		if err != nil {
+			return err
+		}
+		managedFields[i].FieldsV1.Raw = raw
+		workload.SetManagedFields(managedFields)
+		setPatchedContainers(workload, names)
+		return r.Patch(ctx, workload, patch)
+	}
+	return nil
+}
+
+func setPatchedContainers(workload client.Object, names []string) {
+	sort.Strings(names)
+	annotations := workload.GetAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	annotations[annotationPatchedContainers] = strings.Join(names, ",")
+	workload.SetAnnotations(annotations)
+}
+
+func optimisticMergeFrom(obj client.Object) client.Patch {
+	// A JSON merge patch replaces the whole containers list, so a stale read could bring back an old image.
+	return client.StrategicMergeFrom(obj.DeepCopyObject().(client.Object), client.MergeFromWithOptimisticLock{})
+}
+
+func (r *LightrunJavaAgentReconciler) workloadPatchError(ctx context.Context, instance *agentv1beta.LightrunJavaAgent, err error) (reconcile.Result, error) {
+	if apierrors.IsConflict(err) {
+		r.Log.V(1).Info("workload changed during reconcile, will retry", "lightrunJavaAgent", instance.Name)
+		return reconcile.Result{Requeue: true}, nil
+	}
+	r.Log.Error(err, "failed to patch workload", "lightrunJavaAgent", instance.Name)
+	return r.errorStatus(ctx, instance, err)
 }
 
 func (r *LightrunJavaAgentReconciler) addFinalizer(ctx context.Context, lightrunJavaAgent *agentv1beta.LightrunJavaAgent, finalizerName string) error {
