@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"hash/fnv"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -13,7 +12,6 @@ import (
 	agentv1beta "github.com/lightrun-platform/lightrun-k8s-operator/api/v1beta"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -98,7 +96,7 @@ func (r *LightrunJavaAgentReconciler) mapSecretToAgent(ctx context.Context, obj 
 	return requests
 }
 
-// releaseContainers gives up the app containers that older versions applied. The values stay, only our ownership is removed.
+// releaseContainers gives up the app containers that older versions applied, and saves their names in an annotation. The values stay, only our ownership is removed.
 // Can be deleted once upgrades from 0.4.13 and older are no longer supported.
 func (r *LightrunJavaAgentReconciler) releaseContainers(ctx context.Context, workload client.Object, fieldManager string) error {
 	containersPath := []string{"f:spec", "f:template", "f:spec", "f:containers"}
@@ -112,8 +110,22 @@ func (r *LightrunJavaAgentReconciler) releaseContainers(ctx context.Context, wor
 		if err := json.Unmarshal(entry.FieldsV1.Raw, &fields); err != nil {
 			return err
 		}
-		if _, owned, _ := unstructured.NestedFieldNoCopy(fields, containersPath...); !owned {
+		containers, owned, _ := unstructured.NestedMap(fields, containersPath...)
+		if !owned {
 			return nil
+		}
+		names := []string{}
+		for key := range containers {
+			// Keys look like k:{"name":"app"}
+			key, isContainer := strings.CutPrefix(key, "k:")
+			if !isContainer {
+				continue
+			}
+			container := corev1.Container{}
+			if err := json.Unmarshal([]byte(key), &container); err != nil {
+				return err
+			}
+			names = append(names, container.Name)
 		}
 		unstructured.RemoveNestedField(fields, containersPath...)
 		raw, err := json.Marshal(fields)
@@ -122,84 +134,25 @@ func (r *LightrunJavaAgentReconciler) releaseContainers(ctx context.Context, wor
 		}
 		managedFields[i].FieldsV1.Raw = raw
 		workload.SetManagedFields(managedFields)
+		setPatchedContainers(workload, names)
 		return r.Patch(ctx, workload, patch)
 	}
 	return nil
 }
 
+func setPatchedContainers(workload client.Object, names []string) {
+	sort.Strings(names)
+	annotations := workload.GetAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	annotations[annotationPatchedContainers] = strings.Join(names, ",")
+	workload.SetAnnotations(annotations)
+}
+
 func optimisticMergeFrom(obj client.Object) client.Patch {
-	// A JSON merge patch replaces the whole containers list and drops fields this client version does not know.
+	// A JSON merge patch replaces the whole containers list, so a stale read could bring back an old image.
 	return client.StrategicMergeFrom(obj.DeepCopyObject().(client.Object), client.MergeFromWithOptimisticLock{})
-}
-
-// unpatchContainers removes the agent from containers that are not selected (all of them if the selector is empty), and from selected ones whose mount has to change.
-// It must run before the apply that removes the volume. The env var and the mount go in one patch, because the JVM does not start if -agentpath points to a missing file.
-func (r *LightrunJavaAgentReconciler) unpatchContainers(ctx context.Context, workload client.Object, podSpec *corev1.PodSpec, selector []string, initContainer agentv1beta.InitContainer) error {
-	patch := optimisticMergeFrom(workload)
-	before := podSpec.DeepCopy()
-	patchedEnvValue := workload.GetAnnotations()[annotationPatchedEnvValue]
-	patchedVolumeName := patchedSharedVolumeName(podSpec, initContainer.SharedVolumeName)
-	for i := range podSpec.Containers {
-		container := &podSpec.Containers[i]
-		selected := containsString(selector, container.Name)
-		if selected && slices.ContainsFunc(container.VolumeMounts, func(m corev1.VolumeMount) bool {
-			return m.Name == initContainer.SharedVolumeName && m.MountPath == initContainer.SharedVolumeMountPath
-		}) {
-			continue
-		}
-		hadAgent := r.unpatchJavaToolEnv(workload.GetAnnotations(), container)
-		if hadAgent || selected || len(selector) == 0 {
-			// The user can mount a volume with the same name at another path, so match our mount path too.
-			// The annotation has the path of the last patch. It is missing if an older version added the mount but failed to add the env var, so check the path in the CR as well.
-			container.VolumeMounts = slices.DeleteFunc(container.VolumeMounts, func(m corev1.VolumeMount) bool {
-				return m.Name == patchedVolumeName &&
-					(m.MountPath == initContainer.SharedVolumeMountPath || strings.HasPrefix(patchedEnvValue, "-agentpath:"+m.MountPath+"/agent/"))
-			})
-		}
-	}
-	if equality.Semantic.DeepEqual(before, podSpec) {
-		return nil
-	}
-	return r.Patch(ctx, workload, patch)
-}
-
-// patchedSharedVolumeName returns the volume name of the last apply, which can differ from the one in the CR now
-func patchedSharedVolumeName(podSpec *corev1.PodSpec, fallback string) string {
-	for _, container := range podSpec.InitContainers {
-		if container.Name != initContainerName {
-			continue
-		}
-		for _, mount := range container.VolumeMounts {
-			if mount.MountPath == sharedVolumeInitMountPath {
-				return mount.Name
-			}
-		}
-	}
-	return fallback
-}
-
-// detachWorkload removes the agent from the app containers with patches and everything else with an empty apply, which drops all fields we own.
-func (r *LightrunJavaAgentReconciler) detachWorkload(ctx context.Context, workload client.Object, podSpec *corev1.PodSpec, initContainer agentv1beta.InitContainer, kind, fieldManager string) error {
-	if err := r.unpatchContainers(ctx, workload, podSpec, nil, initContainer); err != nil {
-		return err
-	}
-	patch := optimisticMergeFrom(workload)
-	delete(workload.GetAnnotations(), annotationPatchedEnvName)
-	delete(workload.GetAnnotations(), annotationPatchedEnvValue)
-	// The empty apply keeps this one if another manager owns it too, and then no other CR can use the workload.
-	delete(workload.GetAnnotations(), annotationAgentName)
-	if err := r.Patch(ctx, workload, patch); err != nil {
-		return err
-	}
-	empty := &unstructured.Unstructured{}
-	empty.SetGroupVersionKind(appsv1.SchemeGroupVersion.WithKind(kind))
-	empty.SetName(workload.GetName())
-	empty.SetNamespace(workload.GetNamespace())
-	return r.Patch(ctx, empty, client.Apply, client.FieldOwner(fieldManager), client.ForceOwnership)
-}
-
-func hasSelectedContainer(podSpec *corev1.PodSpec, selector []string) bool {
-	return slices.ContainsFunc(podSpec.Containers, func(c corev1.Container) bool { return containsString(selector, c.Name) })
 }
 
 func (r *LightrunJavaAgentReconciler) workloadPatchError(ctx context.Context, instance *agentv1beta.LightrunJavaAgent, err error) (reconcile.Result, error) {

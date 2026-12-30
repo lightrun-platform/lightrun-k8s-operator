@@ -350,7 +350,7 @@ var _ = Describe("Application container image ownership", func() {
 
 			Expect(imgUserApply(ctx, name, wt, "renamed")).To(Succeed())
 			_, err := imgReconcile(ctx, k8sClient, agent)
-			Expect(err).To(MatchError(errNoMatchingContainer))
+			Expect(err).To(MatchError(ContainSubstring("unable to find matching container")))
 			Expect(imgContainers(ctx, workload)).To(Equal(map[string]string{"renamed": imgAppImage}))
 			imgExpectNoAgent(imgPodSpec(workload).Containers[0])
 
@@ -402,7 +402,7 @@ var _ = Describe("Application container image ownership", func() {
 
 			imgSelect(ctx, agent, "renamed")
 			_, err := imgReconcile(ctx, k8sClient, agent)
-			Expect(err).To(MatchError(errNoMatchingContainer))
+			Expect(err).To(MatchError(ContainSubstring("unable to find matching container")))
 			Expect(imgContainers(ctx, workload)).To(Equal(map[string]string{"app": imgAppImage}))
 			imgExpectAgent(imgPodSpec(workload).Containers[0])
 
@@ -424,7 +424,7 @@ var _ = Describe("Application container image ownership", func() {
 
 			applies := 0
 			_, err := imgReconcile(ctx, &imgApplyHookClient{Client: k8sClient, before: func() { applies++ }}, agent)
-			Expect(err).To(MatchError(errNoMatchingContainer))
+			Expect(err).To(MatchError(ContainSubstring("unable to find matching container")))
 			Expect(applies).To(BeZero())
 			imgRefresh(ctx, workload)
 			Expect(workload.GetResourceVersion()).To(Equal(version))
@@ -454,6 +454,69 @@ var _ = Describe("Application container image ownership", func() {
 			imgExpectAgent(imgPodSpec(workload).Containers[1])
 		},
 		imgBothWorkloads("deselect"),
+	)
+
+	DescribeTable("removes the mount from a container that is no longer selected when its env var was already reset",
+		func(name string, wt agentsv1beta.WorkloadType) {
+			workload := imgWorkload(name, wt)
+			spec := imgPodSpec(workload)
+			spec.Containers = append(spec.Containers, corev1.Container{Name: "side", Image: imgAppImage})
+			imgCreate(ctx, workload)
+			agent := imgStartAgent(ctx, name, wt, "app", "side")
+
+			imgRefresh(ctx, workload)
+			imgPodSpec(workload).Containers[0].Env = nil
+			Expect(k8sClient.Update(ctx, workload)).To(Succeed())
+			imgSelect(ctx, agent, "side")
+			_, err := imgReconcile(ctx, k8sClient, agent)
+			Expect(err).NotTo(HaveOccurred())
+			imgRefresh(ctx, workload)
+			imgExpectNoAgent(imgPodSpec(workload).Containers[0])
+			imgExpectAgent(imgPodSpec(workload).Containers[1])
+		},
+		imgBothWorkloads("reset"),
+	)
+
+	DescribeTable("keeps a user mount in a container that was never selected",
+		func(name string, wt agentsv1beta.WorkloadType) {
+			workload := imgWorkload(name, wt)
+			spec := imgPodSpec(workload)
+			userMount := corev1.VolumeMount{Name: "lightrun-agent-init", MountPath: "/lightrun"}
+			spec.Volumes = []corev1.Volume{{Name: userMount.Name, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
+			spec.Containers = append(spec.Containers, corev1.Container{Name: "side", Image: imgAppImage, VolumeMounts: []corev1.VolumeMount{userMount}})
+			imgCreate(ctx, workload)
+
+			agent := imgStartAgent(ctx, name, wt, "app")
+			imgRefresh(ctx, workload)
+			Expect(imgPodSpec(workload).Containers[1].VolumeMounts).To(ConsistOf(userMount))
+
+			imgDeleteAgent(ctx, agent)
+			imgRefresh(ctx, workload)
+			imgExpectNoAgent(imgPodSpec(workload).Containers[0])
+			Expect(imgPodSpec(workload).Containers[1].VolumeMounts).To(ConsistOf(userMount))
+		},
+		imgBothWorkloads("sidecar"),
+	)
+
+	DescribeTable("removes the mount of an older operator version from a container deselected during the upgrade",
+		func(name string, wt agentsv1beta.WorkloadType) {
+			workload := imgWorkload(name, wt)
+			spec := imgPodSpec(workload)
+			spec.Containers = append(spec.Containers, corev1.Container{Name: "side", Image: imgAppImage})
+			imgCreate(ctx, workload)
+			imgLegacyApply(ctx, workload, imgAppImage)
+
+			imgStartAgent(ctx, name, wt, "side")
+			imgRefresh(ctx, workload)
+			for _, c := range imgPodSpec(workload).Containers {
+				if c.Name == "app" {
+					imgExpectNoAgent(c)
+				} else {
+					imgExpectAgent(c)
+				}
+			}
+		},
+		imgBothWorkloads("up-desel"),
 	)
 
 	DescribeTable("does not re-add the old container from a stale read after a container rename",
@@ -535,25 +598,6 @@ var _ = Describe("Application container image ownership", func() {
 		imgBothWorkloads("noop"),
 	)
 
-	DescribeTable("leaves the workload alone when the deleted agent no longer owns it",
-		func(name string, wt agentsv1beta.WorkloadType) {
-			workload := imgWorkload(name, wt)
-			imgCreate(ctx, workload)
-			owner := imgStartAgent(ctx, name, wt, "app")
-			other := imgCreateAgent(ctx, name+"-other", name, wt, "app")
-			other.Finalizers = []string{finalizerName}
-			Expect(k8sClient.Update(ctx, other)).To(Succeed())
-			imgRefresh(ctx, workload)
-			Expect(workload.GetAnnotations()).To(HaveKeyWithValue(annotationAgentName, owner.Name))
-			version := workload.GetResourceVersion()
-
-			imgDeleteAgent(ctx, other)
-			imgRefresh(ctx, workload)
-			Expect(workload.GetResourceVersion()).To(Equal(version))
-		},
-		imgBothWorkloads("owner"),
-	)
-
 	DescribeTable("keeps a user mount of a volume with the same name as ours",
 		func(name string, wt agentsv1beta.WorkloadType) {
 			workload := imgWorkload(name, wt)
@@ -572,19 +616,6 @@ var _ = Describe("Application container image ownership", func() {
 			Expect(imgPodSpec(workload).Containers[0].VolumeMounts).To(ConsistOf(userMount))
 		},
 		imgBothWorkloads("usermount"),
-	)
-
-	DescribeTable("lets another agent use the workload after CR deletion when the user also owns our annotation",
-		func(name string, wt agentsv1beta.WorkloadType) {
-			workload := imgWorkload(name, wt)
-			workload.SetAnnotations(map[string]string{annotationAgentName: name})
-			imgCreate(ctx, workload)
-			imgDeleteAgent(ctx, imgStartAgent(ctx, name, wt, "app"))
-
-			_, err := imgReconcile(ctx, k8sClient, imgCreateAgent(ctx, name+"-next", name, wt, "app"))
-			Expect(err).NotTo(HaveOccurred())
-		},
-		imgBothWorkloads("annotation"),
 	)
 
 	It("sends only the changed container fields in a workload patch", func() {

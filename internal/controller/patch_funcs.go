@@ -8,7 +8,9 @@ import (
 	"strings"
 
 	agentv1beta "github.com/lightrun-platform/lightrun-k8s-operator/api/v1beta"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	appsv1ac "k8s.io/client-go/applyconfigurations/apps/v1"
@@ -17,22 +19,20 @@ import (
 )
 
 const (
-	cmNamePrefix              = "lightrunagent-cm-"
-	cmVolumeName              = "lightrunagent-config"
-	initContainerName         = "lightrun-installer"
-	sharedVolumeInitMountPath = "/tmp/"
-	annotationPatchedEnvName  = "lightrun.com/patched-env-name"
-	annotationPatchedEnvValue = "lightrun.com/patched-env-value"
-	annotationConfigMapHash   = "lightrun.com/configmap-hash"
-	annotationAgentName       = "lightrun.com/lightrunjavaagent"
+	cmNamePrefix                = "lightrunagent-cm-"
+	cmVolumeName                = "lightrunagent-config"
+	initContainerName           = "lightrun-installer"
+	sharedVolumeInitMountPath   = "/tmp/"
+	annotationPatchedEnvName    = "lightrun.com/patched-env-name"
+	annotationPatchedEnvValue   = "lightrun.com/patched-env-value"
+	annotationPatchedContainers = "lightrun.com/patched-containers"
+	annotationConfigMapHash     = "lightrun.com/configmap-hash"
+	annotationAgentName         = "lightrun.com/lightrunjavaagent"
 )
 
-var errNoMatchingContainer = errors.New("none of the containers in containerSelector exist in the workload, update containerSelector if a container was renamed")
-
 func (r *LightrunJavaAgentReconciler) createAgentConfig(lightrunJavaAgent *agentv1beta.LightrunJavaAgent) (corev1.ConfigMap, error) {
-	agentMetadata := AgentMetadata{}
-	populateTags(lightrunJavaAgent.Spec.AgentTags, lightrunJavaAgent.Spec.AgentName, &agentMetadata)
-	jsonString, err := json.Marshal(agentMetadata)
+	populateTags(lightrunJavaAgent.Spec.AgentTags, lightrunJavaAgent.Spec.AgentName, &metadata)
+	jsonString, err := json.Marshal(metadata)
 	if err != nil {
 		return corev1.ConfigMap{}, err
 	}
@@ -54,7 +54,7 @@ func (r *LightrunJavaAgentReconciler) createAgentConfig(lightrunJavaAgent *agent
 	return configMap, nil
 }
 
-func (r *LightrunJavaAgentReconciler) patchDeployment(lightrunJavaAgent *agentv1beta.LightrunJavaAgent, secret *corev1.Secret, deploymentApplyConfig *appsv1ac.DeploymentApplyConfiguration, cmDataHash uint64) {
+func (r *LightrunJavaAgentReconciler) patchDeployment(lightrunJavaAgent *agentv1beta.LightrunJavaAgent, secret *corev1.Secret, origDeployment *appsv1.Deployment, deploymentApplyConfig *appsv1ac.DeploymentApplyConfiguration, cmDataHash uint64) error {
 	// init spec.template.spec
 	deploymentApplyConfig.WithSpec(
 		appsv1ac.DeploymentSpec().WithTemplate(
@@ -69,6 +69,10 @@ func (r *LightrunJavaAgentReconciler) patchDeployment(lightrunJavaAgent *agentv1
 	})
 	r.addVolume(deploymentApplyConfig, lightrunJavaAgent)
 	r.addInitContainer(deploymentApplyConfig, lightrunJavaAgent, secret)
+	if !hasSelectedContainer(&origDeployment.Spec.Template.Spec, lightrunJavaAgent.Spec.ContainerSelector) {
+		return errors.New("unable to find matching container to patch")
+	}
+	return nil
 }
 
 func (r *LightrunJavaAgentReconciler) addVolume(deploymentApplyConfig *appsv1ac.DeploymentApplyConfiguration, lightrunJavaAgent *agentv1beta.LightrunJavaAgent) {
@@ -96,7 +100,7 @@ func (r *LightrunJavaAgentReconciler) addVolume(deploymentApplyConfig *appsv1ac.
 		volumes = append(volumes,
 			corev1ac.Volume().WithName("lightrun-secret").
 				WithSecret(corev1ac.SecretVolumeSource().
-					WithSecretName(lightrunJavaAgent.Spec.SecretName).
+					WithSecretName(secret.Name).
 					WithItems(
 						corev1ac.KeyToPath().WithKey("lightrun_key").WithPath("lightrun_key"),
 						corev1ac.KeyToPath().WithKey("pinned_cert_hash").WithPath("pinned_cert_hash"),
@@ -210,26 +214,27 @@ func (r *LightrunJavaAgentReconciler) patchJavaToolEnv(deplAnnotations map[strin
 	return nil
 }
 
-// unpatchJavaToolEnv reports whether the container had the agent in its env var
-func (r *LightrunJavaAgentReconciler) unpatchJavaToolEnv(deplAnnotations map[string]string, container *corev1.Container) bool {
+func (r *LightrunJavaAgentReconciler) unpatchJavaToolEnv(deplAnnotations map[string]string, container *corev1.Container) {
 	patchedEnv := deplAnnotations[annotationPatchedEnvName]
 	patchedEnvValue := deplAnnotations[annotationPatchedEnvValue]
 	if patchedEnv == "" && patchedEnvValue == "" {
-		return false
+		return
 	}
 
 	envVarIndex := findEnvVarIndex(patchedEnv, container.Env)
-	if envVarIndex == -1 || !strings.Contains(container.Env[envVarIndex].Value, patchedEnvValue) {
-		return false
+	if envVarIndex != -1 {
+		value := strings.ReplaceAll(container.Env[envVarIndex].Value, patchedEnvValue, "")
+		value = strings.TrimSpace(value)
+		if value == "" {
+			container.Env = slices.Delete(container.Env, envVarIndex, envVarIndex+1)
+		} else {
+			container.Env[envVarIndex].Value = value
+		}
 	}
-	value := strings.ReplaceAll(container.Env[envVarIndex].Value, patchedEnvValue, "")
-	value = strings.TrimSpace(value)
-	if value == "" {
-		container.Env = slices.Delete(container.Env, envVarIndex, envVarIndex+1)
-	} else {
-		container.Env[envVarIndex].Value = value
-	}
-	return true
+}
+
+func hasSelectedContainer(podSpec *corev1.PodSpec, selector []string) bool {
+	return slices.ContainsFunc(podSpec.Containers, func(c corev1.Container) bool { return containsString(selector, c.Name) })
 }
 
 // Client side patch. If we apply any field of an app container, the API server keeps that container after its owner renames it, but without an image.
@@ -243,8 +248,50 @@ func addVolumeMount(container *corev1.Container, name string, mountPath string) 
 	container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{Name: name, MountPath: mountPath})
 }
 
+// unpatchContainers removes the agent from the containers we patched, except the selected ones whose mount is still correct. It reports whether anything changed.
+// The env var and the mount must go in one patch, before the volume is removed. The JVM does not start if -agentpath points to a missing file.
+func (r *LightrunJavaAgentReconciler) unpatchContainers(annotations map[string]string, podSpec *corev1.PodSpec, selector []string, initContainer agentv1beta.InitContainer) bool {
+	before := podSpec.DeepCopy()
+	patchedContainers := strings.Split(annotations[annotationPatchedContainers], ",")
+	patchedVolumeName := patchedSharedVolumeName(podSpec, initContainer.SharedVolumeName)
+	for i := range podSpec.Containers {
+		container := &podSpec.Containers[i]
+		if !containsString(patchedContainers, container.Name) {
+			continue
+		}
+		if containsString(selector, container.Name) && slices.ContainsFunc(container.VolumeMounts, func(m corev1.VolumeMount) bool {
+			return m.Name == initContainer.SharedVolumeName && m.MountPath == initContainer.SharedVolumeMountPath
+		}) {
+			continue
+		}
+		r.unpatchJavaToolEnv(annotations, container)
+		// The user can mount a volume with the same name at another path, so match our mount path too.
+		// The annotation has the path of the last patch. It is missing if an older version added the mount but failed to add the env var, so check the path in the CR as well.
+		container.VolumeMounts = slices.DeleteFunc(container.VolumeMounts, func(m corev1.VolumeMount) bool {
+			return m.Name == patchedVolumeName &&
+				(m.MountPath == initContainer.SharedVolumeMountPath || strings.HasPrefix(annotations[annotationPatchedEnvValue], "-agentpath:"+m.MountPath+"/agent/"))
+		})
+	}
+	return !equality.Semantic.DeepEqual(before, podSpec)
+}
+
+// patchedSharedVolumeName returns the volume name of the last apply, which can differ from the one in the CR now
+func patchedSharedVolumeName(podSpec *corev1.PodSpec, fallback string) string {
+	for _, container := range podSpec.InitContainers {
+		if container.Name != initContainerName {
+			continue
+		}
+		for _, mount := range container.VolumeMounts {
+			if mount.MountPath == sharedVolumeInitMountPath {
+				return mount.Name
+			}
+		}
+	}
+	return fallback
+}
+
 // patchStatefulSet applies changes to a StatefulSet to inject the Lightrun agent
-func (r *LightrunJavaAgentReconciler) patchStatefulSet(lightrunJavaAgent *agentv1beta.LightrunJavaAgent, secret *corev1.Secret, statefulSetApplyConfig *appsv1ac.StatefulSetApplyConfiguration, cmDataHash uint64) {
+func (r *LightrunJavaAgentReconciler) patchStatefulSet(lightrunJavaAgent *agentv1beta.LightrunJavaAgent, secret *corev1.Secret, origStatefulSet *appsv1.StatefulSet, statefulSetApplyConfig *appsv1ac.StatefulSetApplyConfiguration, cmDataHash uint64) error {
 	// init spec.template.spec
 	statefulSetApplyConfig.WithSpec(
 		appsv1ac.StatefulSetSpec().WithTemplate(
@@ -262,6 +309,10 @@ func (r *LightrunJavaAgentReconciler) patchStatefulSet(lightrunJavaAgent *agentv
 	r.addVolumeToStatefulSet(statefulSetApplyConfig, lightrunJavaAgent)
 	// Add init container to the StatefulSet
 	r.addInitContainerToStatefulSet(statefulSetApplyConfig, lightrunJavaAgent, secret)
+	if !hasSelectedContainer(&origStatefulSet.Spec.Template.Spec, lightrunJavaAgent.Spec.ContainerSelector) {
+		return errors.New("unable to find matching container to patch")
+	}
+	return nil
 }
 
 func (r *LightrunJavaAgentReconciler) addVolumeToStatefulSet(statefulSetApplyConfig *appsv1ac.StatefulSetApplyConfiguration, lightrunJavaAgent *agentv1beta.LightrunJavaAgent) {
@@ -289,7 +340,7 @@ func (r *LightrunJavaAgentReconciler) addVolumeToStatefulSet(statefulSetApplyCon
 		volumes = append(volumes,
 			corev1ac.Volume().WithName("lightrun-secret").
 				WithSecret(corev1ac.SecretVolumeSource().
-					WithSecretName(lightrunJavaAgent.Spec.SecretName).
+					WithSecretName(secret.Name).
 					WithItems(
 						corev1ac.KeyToPath().WithKey("lightrun_key").WithPath("lightrun_key"),
 						corev1ac.KeyToPath().WithKey("pinned_cert_hash").WithPath("pinned_cert_hash"),
