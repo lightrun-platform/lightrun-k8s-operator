@@ -50,7 +50,7 @@ spec:
   containerSelector:
     - app
   # useSecretsAsMountedFiles determines whether to use secret values as environment variables (false) or as mounted files (true)
-  # Default is false for backward compatibility
+  # Default is true since 0.4.0
   useSecretsAsMountedFiles: false
 ---
 apiVersion: v1

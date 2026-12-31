@@ -63,5 +63,5 @@ spec:
   #agentName: "operator-test-agent"
 
   # UseSecretsAsMountedFiles determines whether to use secret values as mounted files (true) or as environment variables (false)
-  # Default is false for better security practices
+  # Default is true since 0.4.0
   useSecretsAsMountedFiles: false
